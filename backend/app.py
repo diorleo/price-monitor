@@ -8,7 +8,7 @@ import io
 import logging
 import os
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, request, send_file, Response
 from flask_cors import CORS
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -74,19 +74,31 @@ def api_dashboard():
     anomalies = c.execute(
         "SELECT COUNT(*) FROM price_snapshots WHERE status NOT IN ('Normal', 'Missing')"
     ).fetchone()[0]
-    critical = c.execute(
-        "SELECT COUNT(*) FROM price_snapshots WHERE status='Critical'"
-    ).fetchone()[0]
-    missing = c.execute(
-        "SELECT COUNT(*) FROM price_snapshots WHERE status='Missing'"
-    ).fetchone()[0]
-    normal = c.execute(
-        "SELECT COUNT(*) FROM price_snapshots WHERE status='Normal'"
-    ).fetchone()[0]
+
+    # ── 完整状态分布（供前端环形图使用，避免前端硬编码为 0）──
+    status_rows = c.execute(
+        "SELECT status, COUNT(*) AS cnt FROM price_snapshots GROUP BY status"
+    ).fetchall()
+    status_counts = {"Normal": 0, "Low": 0, "High": 0,
+                     "Critical": 0, "Missing": 0, "Unauthorized": 0}
+    for r in status_rows:
+        status_counts[r['status']] = r['cnt']
+
+    critical = status_counts["Critical"]
+    missing = status_counts["Missing"]
+    normal = status_counts["Normal"]
+
+    # ── 最近一次爬取时间：优先取价格快照的 MAX(crawl_time)，
+    #    这样即使清空任务日志，也不会丢失「Last Crawl」指示 ──
+    last_crawl = c.execute(
+        "SELECT MAX(crawl_time) AS t FROM price_snapshots"
+    ).fetchone()['t']
 
     last_log = c.execute(
         "SELECT start_time, end_time FROM task_logs WHERE status!='running' ORDER BY id DESC LIMIT 1"
     ).fetchone()
+    if not last_crawl and last_log:
+        last_crawl = last_log['end_time']
 
     # 各渠道异常数统计
     channel_anomalies = c.execute("""
@@ -116,7 +128,12 @@ def api_dashboard():
         "critical": critical,
         "missing": missing,
         "normal": normal,
-        "last_crawl": last_log['end_time'] if last_log else None,
+        "low": status_counts["Low"],
+        "high": status_counts["High"],
+        "unauthorized": status_counts["Unauthorized"],
+        "status_counts": status_counts,
+        "total_listings": sum(status_counts.values()),
+        "last_crawl": last_crawl,
         "channel_anomalies": [dict(r) for r in channel_anomalies],
         "recent_anomalies": [dict(r) for r in recent_anomalies],
     })
@@ -133,6 +150,33 @@ def api_prices():
     catalog = request.args.get('catalog', '')
     page = max(1, int(request.args.get('page', 1)))
     page_size = min(200, int(request.args.get('page_size', 50)))
+
+    # ── 排序：白名单校验，防止 SQL 注入 ──
+    sort_field = request.args.get('sort', '')
+    sort_dir = request.args.get('dir', 'asc').lower()
+    SORTABLE = {
+        'channel': 'ps.channel',
+        'product_code': 'ps.product_code',
+        'msrp': 'ps.msrp',
+        'listing_price': 'ps.listing_price',
+        'price_diff': 'ps.price_diff',
+        'diff_pct': 'ps.diff_pct',
+        'status': ('ps.status', "CASE ps.status WHEN 'Critical' THEN 0 WHEN 'Low' THEN 1 "
+                                "WHEN 'High' THEN 2 WHEN 'Unauthorized' THEN 3 "
+                                "WHEN 'Missing' THEN 4 ELSE 5 END"),
+        'crawl_time': 'ps.crawl_time',
+    }
+    if sort_field in SORTABLE:
+        col = SORTABLE[sort_field]
+        # status 用严重度排序，其余用列值
+        if isinstance(col, tuple):
+            order_sql = f"{col[1]} {'ASC' if sort_dir == 'asc' else 'DESC'}, ps.crawl_time DESC"
+        else:
+            direction = 'ASC' if sort_dir == 'asc' else 'DESC'
+            order_sql = f"{col} {direction}, ps.crawl_time DESC"
+    else:
+        # 默认：严重偏差优先
+        order_sql = "ABS(COALESCE(ps.diff_pct,0)) DESC, ps.crawl_time DESC"
 
     conn = get_conn()
     c = conn.cursor()
@@ -165,7 +209,7 @@ def api_prices():
             FROM price_snapshots ps
             LEFT JOIN products p ON ps.product_code=p.code
             {where_clause}
-            ORDER BY ABS(COALESCE(ps.diff_pct,0)) DESC, ps.crawl_time DESC
+            ORDER BY {order_sql}
             LIMIT ? OFFSET ?""",
         params + [page_size, offset]
     ).fetchall()
@@ -176,6 +220,8 @@ def api_prices():
         "page": page,
         "page_size": page_size,
         "pages": (total + page_size - 1) // page_size,
+        "sort": sort_field or None,
+        "dir": sort_dir,
         "data": [dict(r) for r in rows]
     })
 
@@ -201,13 +247,17 @@ def api_history():
         where.append("channel = ?")
         params.append(channel)
 
+    # ── 按天数过滤（此前只 LIMIT days*10，完全不看日期，导致「近7天」返回全部历史）──
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    where.append("date >= ?")
+    params.append(cutoff)
+
     rows = c.execute(
-        f"""SELECT date, channel, listing_price, msrp, diff_pct, status
+        f"""SELECT date, channel, listing_price, msrp, diff_pct, status, crawl_time
             FROM price_history
             WHERE {' AND '.join(where)}
-            ORDER BY date ASC, channel ASC
-            LIMIT ?""",
-        params + [days * 10]
+            ORDER BY date ASC, channel ASC""",
+        params
     ).fetchall()
     conn.close()
     return jsonify([dict(r) for r in rows])
@@ -365,6 +415,16 @@ def api_tasks():
     return jsonify(result)
 
 
+@app.route('/api/tasks', methods=['DELETE'])
+def api_tasks_clear():
+    """清空所有任务日志（前端 Clear Logs 按钮）"""
+    conn = get_conn()
+    conn.execute("DELETE FROM task_logs")
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "deleted": "all"})
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # API: Trigger Crawl
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -407,9 +467,22 @@ def api_crawl_status():
         "SELECT * FROM task_logs ORDER BY id DESC LIMIT 1"
     ).fetchone()
     conn.close()
+    last_task = None
+    if last:
+        last_task = dict(last)
+        # errors 在 DB 里是 JSON 字符串，必须解析为数组，
+        # 否则前端 join() 会退化成逐字符拼接输出乱码
+        raw_err = last_task.get('errors')
+        if isinstance(raw_err, str):
+            try:
+                last_task['errors'] = json.loads(raw_err or '[]')
+            except Exception:
+                last_task['errors'] = [raw_err] if raw_err else []
+        elif raw_err is None:
+            last_task['errors'] = []
     return jsonify({
         "running": running,
-        "last_task": dict(last) if last else None,
+        "last_task": last_task,
     })
 
 
@@ -444,6 +517,8 @@ def api_export():
     fmt = request.args.get('format', 'csv').lower()
     channel = request.args.get('channel', '')
     status = request.args.get('status', '')
+    q = request.args.get('q', '').strip()
+    catalog = request.args.get('catalog', '')
 
     where, params = [], []
     if channel:
@@ -452,25 +527,35 @@ def api_export():
     if status:
         where.append("status = ?")
         params.append(status)
+    if q:
+        where.append("(product_code LIKE ? OR product_name LIKE ? OR channel LIKE ?)")
+        params += [f'%{q}%', f'%{q}%', f'%{q}%']
+    if catalog:
+        where.append("catalog = ?")
+        params.append(catalog)
     clause = ("WHERE " + " AND ".join(where)) if where else ""
 
     conn = get_conn()
+    # catalog 字段通过 LEFT JOIN products 带出
     rows = conn.execute(
-        f"""SELECT channel, product_code, product_name, msrp, listing_price,
-                   price_diff, diff_pct, status, product_url, crawl_time
-            FROM price_snapshots {clause}
-            ORDER BY channel, product_code""",
+        f"""SELECT ps.channel, ps.product_code, ps.product_name, ps.msrp,
+                   ps.listing_price, ps.price_diff, ps.diff_pct, ps.status,
+                   ps.product_url, ps.crawl_time, p.catalog
+            FROM price_snapshots ps
+            LEFT JOIN products p ON ps.product_code = p.code
+            {clause}
+            ORDER BY ps.channel, ps.product_code""",
         params
     ).fetchall()
     conn.close()
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Channel", "Product Code", "Product Name", "MSRP",
+    writer.writerow(["Channel", "Product Code", "Product Name", "Category", "MSRP",
                      "Listing Price", "Price Diff", "Diff %", "Status", "URL", "Crawl Time"])
     for r in rows:
         writer.writerow([
-            r['channel'], r['product_code'], r['product_name'],
+            r['channel'], r['product_code'], r['product_name'], r['catalog'] or '',
             f"${r['msrp']:.2f}" if r['msrp'] else '',
             f"${r['listing_price']:.2f}" if r['listing_price'] else 'N/A',
             f"${r['price_diff']:.2f}" if r['price_diff'] is not None else 'N/A',

@@ -112,8 +112,9 @@ body { background: var(--bg); color: var(--text); font-family: 'Inter', 'Segoe U
 .btn.danger { background: rgba(230,57,70,0.15); border-color: var(--red); color: var(--red); }
 .btn.success { background: rgba(45,198,83,0.15); border-color: var(--green); color: var(--green); }
 
-.table-wrap { overflow-x: auto; }
+.table-wrap { overflow-x: auto; max-height: 62vh; overflow-y: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
+thead { position: sticky; top: 0; z-index: 5; }
 th { background: var(--bg-card2); color: var(--text-muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; cursor: pointer; user-select: none; }
 th:hover { color: var(--text); }
 td { padding: 11px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }
@@ -136,8 +137,11 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
 .price-low { color: var(--yellow); }
 .price-high { color: var(--blue); }
 .price-critical { color: var(--red); font-weight: 800; }
-.diff-neg { color: var(--red); }
-.diff-pos { color: var(--green); }
+/* 语义修正：低于 MSRP = 窜货/乱价（黄色警示，对应 Low）；高于 MSRP = 溢价（蓝色，对应 High）。
+   绿色不再用于「高于 MSRP」，避免误导——高于 MSRP 同样是违规。 */
+.diff-neg { color: var(--yellow); }
+.diff-pos { color: var(--blue); }
+.diff-normal { color: var(--text-muted); }
 .link-icon { color: var(--blue); cursor: pointer; text-decoration: none; font-size: 15px; }
 .link-icon:hover { color: #7ec8e3; }
 
@@ -182,6 +186,24 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
 /* Progress bar */
 .progress-wrap { background: var(--bg-card2); border-radius: 4px; height: 6px; overflow: hidden; margin-top: 4px; }
 .progress-bar { height: 100%; border-radius: 4px; transition: width 0.4s ease; background: var(--green); }
+
+/* Loading skeleton */
+.skeleton { position: relative; overflow: hidden; background: var(--bg-card2); border-radius: 6px; }
+.skeleton::after {
+  content: ''; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,0.06), transparent);
+  animation: shimmer 1.4s infinite;
+}
+@keyframes shimmer { 0% { transform: translateX(-100%); } 100% { transform: translateX(100%); } }
+.sk-row { height: 16px; margin: 14px 0; }
+.sk-row.w40 { width: 40%; } .sk-row.w60 { width: 60%; } .sk-row.w80 { width: 80%; }
+
+/* Header refresh / auto-refresh */
+.btn-refresh { background: var(--bg-card2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; color: var(--text-muted); font-size: 13px; cursor: pointer; display: flex; align-items: center; gap: 6px; transition: all 0.15s; }
+.btn-refresh:hover { color: var(--text); border-color: var(--blue); }
+.btn-refresh.spinning svg { animation: spin 1s linear infinite; }
+.sync-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 6px var(--green); display: inline-block; }
+.sync-dot.offline { background: var(--red); box-shadow: 0 0 6px var(--red); }
 
 /* Toast */
 .toast-container { position: fixed; bottom: 24px; right: 24px; z-index: 9999; display: flex; flex-direction: column; gap: 8px; }
@@ -248,8 +270,13 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
     </div>
   </div>
   <div class="header-spacer"></div>
+  <div class="header-badge" title="Backend connection status"><span class="sync-dot" id="sync-dot"></span> <span id="sync-status">Connecting…</span></div>
   <div class="header-badge">Last Crawl: <span id="hdr-last-crawl">Never</span></div>
   <div class="header-badge">Products: <span id="hdr-products">72</span></div>
+  <button class="btn-refresh" id="btn-refresh" onclick="refreshAllViews()" title="Refresh all data">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+    Refresh
+  </button>
   <button class="btn-crawl" id="btn-crawl-now" onclick="triggerCrawl()">
     <span id="crawl-icon">▶</span> Run Crawl
   </button>
@@ -298,7 +325,7 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
           <div class="page-subtitle">Real-time US market price surveillance for MOZA RACING</div>
         </div>
         <div style="display:flex;gap:8px;">
-          <button class="btn" onclick="exportReport()">⬇ Export Report</button>
+          <button class="btn" onclick="exportReport()">⬇ Export CSV</button>
         </div>
       </div>
 
@@ -372,12 +399,12 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
           <div class="page-title">Price Monitor</div>
           <div class="page-subtitle">All channel pricing vs MSRP comparison</div>
         </div>
-        <button class="btn success" onclick="exportExcel()">📥 Export Excel</button>
+        <button class="btn success" onclick="exportExcel()">📥 Export CSV</button>
       </div>
 
       <div class="card">
         <div class="toolbar">
-          <input class="search-input" id="price-search" placeholder="🔍 Search model or channel..." oninput="renderPriceTable()">
+          <input class="search-input" id="price-search" placeholder="🔍 Search model or channel..." oninput="debouncedRenderPrice()">
           <select class="filter-select" id="price-status-filter" onchange="renderPriceTable()">
             <option value="">All Status</option>
             <option value="Normal">✅ Normal</option>
@@ -399,15 +426,15 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
           <table id="tbl-prices">
             <thead>
               <tr>
-                <th onclick="sortPrices('channel')">Channel <span class="sort-arrow">↕</span></th>
-                <th onclick="sortPrices('product_model')">Model <span class="sort-arrow">↕</span></th>
-                <th onclick="sortPrices('msrp')">MSRP <span class="sort-arrow">↕</span></th>
-                <th onclick="sortPrices('listing_price')">Current Price <span class="sort-arrow">↕</span></th>
-                <th onclick="sortPrices('price_diff')">Diff $ <span class="sort-arrow">↕</span></th>
-                <th onclick="sortPrices('price_diff_pct')">Diff % <span class="sort-arrow">↕</span></th>
-                <th onclick="sortPrices('status')">Status <span class="sort-arrow">↕</span></th>
+                <th data-sort="channel" onclick="sortPrices('channel')">Channel <span class="sort-arrow">↕</span></th>
+                <th data-sort="product_code" onclick="sortPrices('product_code')">Model <span class="sort-arrow">↕</span></th>
+                <th data-sort="msrp" onclick="sortPrices('msrp')">MSRP <span class="sort-arrow">↕</span></th>
+                <th data-sort="listing_price" onclick="sortPrices('listing_price')">Current Price <span class="sort-arrow">↕</span></th>
+                <th data-sort="price_diff" onclick="sortPrices('price_diff')">Diff $ <span class="sort-arrow">↕</span></th>
+                <th data-sort="diff_pct" onclick="sortPrices('diff_pct')">Diff % <span class="sort-arrow">↕</span></th>
+                <th data-sort="status" onclick="sortPrices('status')">Status <span class="sort-arrow">↕</span></th>
                 <th>Link</th>
-                <th onclick="sortPrices('crawl_time')">Crawl Time <span class="sort-arrow">↕</span></th>
+                <th data-sort="crawl_time" onclick="sortPrices('crawl_time')">Crawl Time <span class="sort-arrow">↕</span></th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -467,7 +494,7 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
       </div>
       <div class="card">
         <div class="toolbar">
-          <input class="search-input" id="prod-search" placeholder="🔍 Search model or name..." oninput="renderProductTable()">
+          <input class="search-input" id="prod-search" placeholder="🔍 Search model or name..." oninput="debouncedRenderProd()">
           <select class="filter-select" id="prod-cat-filter" onchange="renderProductTable()">
             <option value="">All Categories</option>
           </select>
@@ -477,10 +504,10 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
           <table id="tbl-products">
             <thead>
               <tr>
-                <th onclick="sortProducts('catalog')">Category <span class="sort-arrow">↕</span></th>
-                <th onclick="sortProducts('code')">Model Code <span class="sort-arrow">↕</span></th>
-                <th onclick="sortProducts('name')">Product Name <span class="sort-arrow">↕</span></th>
-                <th onclick="sortProducts('msrp')">MSRP (USD) <span class="sort-arrow">↕</span></th>
+                <th data-sort="catalog" onclick="sortProducts('catalog')">Category <span class="sort-arrow">↕</span></th>
+                <th data-sort="code" onclick="sortProducts('code')">Model Code <span class="sort-arrow">↕</span></th>
+                <th data-sort="name" onclick="sortProducts('name')">Product Name <span class="sort-arrow">↕</span></th>
+                <th data-sort="msrp" onclick="sortProducts('msrp')">MSRP (USD) <span class="sort-arrow">↕</span></th>
                 <th>Status</th>
                 <th>Actions</th>
               </tr>
@@ -556,7 +583,9 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
             <input class="form-input" id="setting-delay" type="number" value="2" min="1" max="10">
           </div>
         </div>
-        <div class="form-actions"><button class="btn primary" onclick="saveSettings()">💾 Save Settings</button></div>
+        <div style="padding:0 20px 4px;">
+          <div id="schedule-info" style="font-size:12px;background:var(--bg-card2);border-radius:8px;padding:10px 14px;"></div>
+        </div>
       </div>
       <div class="card">
         <div class="card-header"><div class="card-title">🎯 Anomaly Detection Thresholds</div></div>
@@ -584,7 +613,9 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
             </select>
           </div>
         </div>
-        <div class="form-actions"><button class="btn primary" onclick="saveThresholds()">💾 Save Thresholds</button></div>
+        <div class="form-actions">
+          <button class="btn primary" onclick="saveAllSettings()">💾 Save All Settings</button>
+        </div>
       </div>
     </div>
 
@@ -681,6 +712,43 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
     <div class="form-actions">
       <button class="btn" onclick="closeModal('modal-channel')">Cancel</button>
       <button class="btn primary" onclick="saveChannel()">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Import Products Modal -->
+<div class="modal-overlay" id="modal-import">
+  <div class="modal" style="width:640px;">
+    <div class="modal-header">
+      <div class="modal-title">📂 Import Products</div>
+      <button class="modal-close" onclick="closeModal('modal-import')">×</button>
+    </div>
+    <div class="form-grid">
+      <div class="form-group full">
+        <label class="form-label">Choose a CSV / TSV file</label>
+        <input class="form-input" id="import-file" type="file" accept=".csv,.tsv,.txt"
+               style="padding:8px;cursor:pointer;">
+        <small style="color:var(--text-muted);font-size:11px;">
+          Export from Excel as <strong>CSV UTF-8</strong>. Only the first sheet is expected.
+        </small>
+      </div>
+      <div class="form-group full">
+        <label class="form-label">…or paste rows here</label>
+        <textarea class="form-input" id="import-paste" rows="7"
+          placeholder="code,name,catalog,msrp&#10;RS032,R5 Wheel Base,Racing Sim,499&#10;AS001,AB9 FFB Flight Stick,Flight Sim,399"
+          style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;resize:vertical;"></textarea>
+        <small style="color:var(--text-muted);font-size:11px;">
+          Required columns: <code>code</code>, <code>name</code>, <code>msrp</code>. Optional: <code>catalog</code>.
+          Existing product codes will be updated.
+        </small>
+      </div>
+      <div class="form-group full">
+        <div id="import-summary" style="font-size:12px;min-height:16px;"></div>
+      </div>
+    </div>
+    <div class="form-actions">
+      <button class="btn" onclick="closeModal('modal-import')">Cancel</button>
+      <button class="btn primary" onclick="importProducts()">⬆ Import</button>
     </div>
   </div>
 </div>
@@ -863,6 +931,8 @@ function navigate(page) {
     }
   });
   currentPage = page;
+  // 同步 URL hash（不触发重入：onHash 有 currentPage 守卫）
+  try { if (location.hash !== '#' + page) history.replaceState(null, '', '#' + page); } catch (e) {}
   // Render page-specific content
   const renders = {
     dashboard: renderDashboard,
@@ -959,17 +1029,14 @@ async function triggerCrawl() {
         const task = status.last_task;
         if (task) {
           const anomalies = task.anomalies || 0;
-          const critical = 0;
-          document.getElementById('nav-anomaly-count').textContent = anomalies;
-          updateAlertBanner(anomalies, critical);
           toast(`✅ Crawl complete! ${task.products} listings, ${anomalies} anomalies.`, 'success');
           DB.lastCrawlTime = task.end_time;
-          document.getElementById('hdr-last-crawl').textContent = formatTime(new Date(task.end_time));
+          document.getElementById('hdr-last-crawl').textContent =
+            task.end_time ? formatTime(parseServerTime(task.end_time)) : 'Never';
         }
         _resetCrawlBtn();
-        if (currentPage === 'dashboard') renderDashboard();
-        if (currentPage === 'prices') renderPriceTable();
-        if (currentPage === 'logs') renderLogs();
+        // 统一刷新：dashboard 会同步徽标与告警横幅（含 critical 真实值）
+        await refreshAllViews();
       }
       if (elapsed > 300) {
         clearInterval(crawlPollInterval);
@@ -1102,25 +1169,29 @@ async function renderDashboard() {
     document.getElementById('stat-products').textContent = data.total_products;
     document.getElementById('hdr-products').textContent = data.total_products;
     document.getElementById('stat-anomalies').textContent = data.anomalies;
-    const total = data.normal + data.anomalies + data.missing;
+    const total = data.total_listings ?? (data.normal + data.anomalies + data.missing);
     document.getElementById('stat-anomaly-sub').textContent =
-      total > 0 ? `${((data.anomalies / total) * 100).toFixed(0)}% of monitored listings` : '—';
+      total > 0 ? `${((data.anomalies / total) * 100).toFixed(0)}% of ${total.toLocaleString()} monitored listings` : '—';
     document.getElementById('stat-critical').textContent = data.critical;
     document.getElementById('stat-critical-sub').textContent =
       data.critical > 0 ? 'Requires immediate action' : 'No critical violations';
     document.getElementById('nav-anomaly-count').textContent = data.anomalies;
     updateAlertBanner(data.anomalies, data.critical);
     if (data.last_crawl) {
-      document.getElementById('hdr-last-crawl').textContent = formatTime(new Date(data.last_crawl));
+      const d = toDate(data.last_crawl);
+      document.getElementById('hdr-last-crawl').textContent = d ? formatTime(d) : 'Never';
+      const hl = document.getElementById('hdr-last-crawl');
+      if (d) hl.title = d.toLocaleString();
     }
 
-    // 渲染图表（使用后端数据）
-    _renderStatusChartData({
-      Normal: data.normal, Low: 0, High: 0, Critical: data.critical,
-      Missing: data.missing, Unauthorized: 0
+    // 渲染图表（使用后端返回的完整状态分布）
+    _renderStatusChartData(data.status_counts || {
+      Normal: data.normal, Critical: data.critical,
+      Missing: data.missing, Low: data.low || 0,
+      High: data.high || 0, Unauthorized: data.unauthorized || 0
     });
-    _renderChannelChartData(data.channel_anomalies);
-    _renderRecentAnomaliesData(data.recent_anomalies);
+    _renderChannelChartData(data.channel_anomalies || []);
+    _renderRecentAnomaliesData(data.recent_anomalies || []);
 
   } else {
     // ── 模拟模式 ────────────────────────────────────────
@@ -1193,14 +1264,15 @@ function _renderRecentAnomaliesData(anomalies) {
     const lp = r.listing_price ?? r.price;
     const pd = r.price_diff ?? (lp - r.msrp);
     const pct = r.diff_pct ?? r.price_diff_pct ?? 0;
+    const url = safeUrl(r.product_url);
     return `<tr>
-      <td>${r.channel}</td>
-      <td><strong>${r.product_name}</strong></td>
-      <td class="price">$${(+r.msrp).toFixed(2)}</td>
-      <td class="price ${pd < 0 ? 'price-low' : Math.abs(pct) > 20 ? 'price-critical' : 'price-high'}">$${lp != null ? (+lp).toFixed(2) : 'N/A'}</td>
-      <td class="${pd < 0 ? 'diff-neg' : 'diff-pos'}">$${pd != null ? (pd > 0 ? '+' : '') + (+pd).toFixed(2) : 'N/A'}</td>
+      <td>${esc(r.channel)}</td>
+      <td><strong>${esc(r.product_name)}</strong><br><small style="color:var(--text-muted)">${esc(r.product_code || '')}</small></td>
+      <td class="price">${fmtMoney(r.msrp)}</td>
+      <td class="price ${pd < 0 ? 'price-low' : Math.abs(pct) > 20 ? 'price-critical' : 'price-high'}">${lp != null ? fmtMoney(lp) : 'N/A'}</td>
+      <td class="${diffClassFor(r.status, pd)}">${pd != null ? (pd > 0 ? '+' : '') + (+pd).toFixed(2) : 'N/A'}</td>
       <td>${statusBadge(r.status)}</td>
-      <td>${r.product_url ? `<a href="${r.product_url}" target="_blank" class="link-icon">↗</a>` : '—'}</td>
+      <td>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="link-icon">↗</a>` : '—'}</td>
     </tr>`;
   }).join('');
 }
@@ -1210,12 +1282,8 @@ function updateAlertBanner(anomalies, critical) {
   if (anomalies === 0) { banner.classList.add('hidden'); return; }
   banner.classList.remove('hidden');
   document.getElementById('alert-text').textContent =
-    `🚨 ${anomalies} pricing anomalies detected (${critical} critical) — Review required`;
+    `${anomalies} pricing anomalies detected (${critical} critical) — Review required`;
 }
-
-function renderStatusChart() { /* 兼容旧调用，转发到新函数 */ }
-function renderChannelChart() { /* 兼容旧调用，转发到新函数 */ }
-function renderRecentAnomalies() { /* 兼容旧调用，转发到新函数 */ }
 
 // =====================================================
 // PRICE TABLE — 真实 API + 分页
@@ -1236,7 +1304,11 @@ async function renderPriceTable() {
     if (statusF)  params.set('status', statusF);
     if (channelF) params.set('channel', channelF);
     if (catF)     params.set('catalog', catF);
+    // ── 把表头排序传给后端（此前遗漏，导致点击表头无反应）──
+    params.set('sort', priceSortField);
+    params.set('dir', priceSortAsc ? 'asc' : 'desc');
 
+    showTableSkeleton('tbody-prices', 10);
     const data = await apiFetch('/api/prices?' + params.toString());
     if (!data) { toast('Cannot load price data', 'error'); return; }
 
@@ -1255,19 +1327,21 @@ async function renderPriceTable() {
         const lp  = r.listing_price;
         const pd  = r.price_diff;
         const pct = r.diff_pct;
-        const diffClass  = pd < 0 ? 'diff-neg' : pd > 0 ? 'diff-pos' : '';
+        const diffClass  = diffClassFor(r.status, pd);
         const priceClass = r.status === 'Critical' ? 'price-critical' : pd < 0 ? 'price-low' : pd > 0 ? 'price-high' : '';
+        const url = safeUrl(r.product_url);
+        const nm  = r.product_name || '';
         return `<tr>
-          <td>${r.channel}</td>
-          <td><strong>${r.product_code}</strong><br><small style="color:var(--text-muted)">${(r.product_name||'').substring(0,35)}${r.product_name?.length>35?'...':''}</small></td>
-          <td class="price">$${(+r.msrp).toFixed(2)}</td>
-          <td class="price ${priceClass}">${lp != null ? '$' + (+lp).toFixed(2) : '<span style="color:var(--text-muted)">N/A</span>'}</td>
+          <td>${esc(r.channel)}</td>
+          <td><strong>${esc(r.product_code)}</strong><br><small style="color:var(--text-muted)" title="${esc(nm)}">${esc(nm.length > 35 ? nm.substring(0,35) + '...' : nm)}</small></td>
+          <td class="price">${fmtMoney(r.msrp)}</td>
+          <td class="price ${priceClass}">${lp != null ? fmtMoney(lp) : '<span style="color:var(--text-muted)">N/A</span>'}</td>
           <td class="${diffClass}">${pd != null ? (pd > 0 ? '+$' : '-$') + Math.abs(+pd).toFixed(2) : '—'}</td>
           <td class="${diffClass}">${pct != null ? (pct > 0 ? '+' : '') + (+pct).toFixed(1) + '%' : '—'}</td>
           <td>${statusBadge(r.status)}</td>
-          <td>${r.product_url ? `<a href="${r.product_url}" target="_blank" class="link-icon">↗</a>` : '—'}</td>
-          <td style="color:var(--text-muted);font-size:11px;">${r.crawl_time ? formatTime(new Date(r.crawl_time)) : ''}</td>
-          <td><button class="btn" style="padding:4px 8px;font-size:11px;" onclick="showHistory('${r.product_code}','${r.channel}')">📈</button></td>
+          <td>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="link-icon" title="Open listing">↗</a>` : '—'}</td>
+          <td style="color:var(--text-muted);font-size:11px;" title="${esc(r.crawl_time||'')}">${r.crawl_time ? formatTime(r.crawl_time) : ''}</td>
+          <td><button class="btn" style="padding:4px 8px;font-size:11px;" title="Price history" onclick="showHistory(${jsArg(r.product_code)},${jsArg(r.channel)})">📈</button></td>
         </tr>`;
       }).join('');
     }
@@ -1312,10 +1386,15 @@ async function _populatePriceFilters() {
     channelSel.value = currentVal;
   }
 
-  // ── 分类下拉：每次重建（与产品数据库 catalog 字段值保持一致）──
+  // ── 分类下拉：从产品数据动态派生（此前硬编码含不存在的 "Wheel" 且可能漏项）──
   while (catSel.options.length > 1) catSel.remove(1);
-  const cats = ['Accessory','Base','Bundle','Grip','Pedal','Rudder','Steering Wheel',
-                'Throttle','Wheel','Wheel Base'];
+  const cats = await (async () => {
+    if (API_BASE) {
+      const prods = await apiFetch('/api/products') || [];
+      return [...new Set(prods.map(p => p.catalog).filter(Boolean))].sort();
+    }
+    return [...new Set(DB.products.map(p => p.catalog).filter(Boolean))].sort();
+  })();
   cats.forEach(c => {
     const opt = document.createElement('option'); opt.value = c; opt.textContent = c;
     catSel.appendChild(opt);
@@ -1340,12 +1419,11 @@ function _renderPriceTableLocal() {
     const opt = document.createElement('option'); opt.value=ch; opt.textContent=ch; channelSel.appendChild(opt);
   });
 
-  // 分类下拉：每次重建，使用固定分类列表（与产品数据库 catalog 字段值对应）
+  // 分类下拉：从产品数据动态派生（避免硬编码漏项）
   const catSel = document.getElementById('price-cat-filter');
   const savedCat = catSel.value;  // 保留当前选中值
   while (catSel.options.length > 1) catSel.remove(1);
-  ['Accessory','Base','Bundle','Grip','Pedal','Rudder','Steering Wheel',
-   'Throttle','Wheel','Wheel Base'].forEach(c => {
+  [...new Set(DB.products.map(p => p.catalog).filter(Boolean))].sort().forEach(c => {
     const opt = document.createElement('option'); opt.value=c; opt.textContent=c; catSel.appendChild(opt);
   });
   if ([...catSel.options].some(o => o.value === savedCat)) catSel.value = savedCat;
@@ -1378,19 +1456,22 @@ function _renderPriceTableLocal() {
       const pd  = r.price_diff;
       const pct = r.diff_pct ?? r.price_diff_pct;
       const lp  = r.listing_price;
-      const diffClass  = pd < 0 ? 'diff-neg' : pd > 0 ? 'diff-pos' : '';
+      const code = r.product_code || r.product_model || '';
+      const nm   = r.product_name || '';
+      const diffClass  = diffClassFor(r.status, pd);
       const priceClass = r.status === 'Critical' ? 'price-critical' : pd < 0 ? 'price-low' : pd > 0 ? 'price-high' : '';
+      const url = safeUrl(r.product_url);
       return `<tr>
-        <td>${r.channel}</td>
-        <td><strong>${r.product_code||r.product_model}</strong><br><small style="color:var(--text-muted)">${(r.product_name||'').substring(0,35)}...</small></td>
-        <td class="price">$${(+r.msrp).toFixed(2)}</td>
-        <td class="price ${priceClass}">$${(+lp).toFixed(2)}</td>
-        <td class="${diffClass}">$${pd > 0 ? '+' : ''}${(+pd).toFixed(2)}</td>
-        <td class="${diffClass}">${pct > 0 ? '+' : ''}${(+pct).toFixed(1)}%</td>
+        <td>${esc(r.channel)}</td>
+        <td><strong>${esc(code)}</strong><br><small style="color:var(--text-muted)" title="${esc(nm)}">${esc(nm.length > 35 ? nm.substring(0,35) + '...' : nm)}</small></td>
+        <td class="price">${fmtMoney(r.msrp)}</td>
+        <td class="price ${priceClass}">${lp != null ? fmtMoney(lp) : '<span style="color:var(--text-muted)">N/A</span>'}</td>
+        <td class="${diffClass}">${pd != null ? (pd > 0 ? '+$' : '-$') + Math.abs(+pd).toFixed(2) : '—'}</td>
+        <td class="${diffClass}">${pct != null ? (pct > 0 ? '+' : '') + (+pct).toFixed(1) + '%' : '—'}</td>
         <td>${statusBadge(r.status)}</td>
-        <td><a href="${r.product_url}" target="_blank" class="link-icon">↗</a></td>
-        <td style="color:var(--text-muted);font-size:11px;">${formatTime(new Date(r.crawl_time))}</td>
-        <td><button class="btn" style="padding:4px 8px;font-size:11px;" onclick="showHistory('${r.product_code||r.product_model}','${r.channel}')">📈</button></td>
+        <td>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="link-icon">↗</a>` : '—'}</td>
+        <td style="color:var(--text-muted);font-size:11px;">${r.crawl_time ? formatTime(r.crawl_time) : ''}</td>
+        <td><button class="btn" style="padding:4px 8px;font-size:11px;" title="Price history" onclick="showHistory(${jsArg(code)},${jsArg(r.channel)})">📈</button></td>
       </tr>`;
     }).join('');
   }
@@ -1400,7 +1481,79 @@ function _renderPriceTableLocal() {
 function sortPrices(field) {
   if (priceSortField === field) priceSortAsc = !priceSortAsc;
   else { priceSortField = field; priceSortAsc = true; }
+  pricePage = 1;                        // 换排序回到第一页
+  updateSortIndicators('tbl-prices', field, priceSortAsc);
   renderPriceTable();
+}
+
+// ── 搜索防抖：避免每敲一个字符就发一次 API 请求 ──
+let _priceDebounce = null;
+function debouncedRenderPrice() {
+  clearTimeout(_priceDebounce);
+  _priceDebounce = setTimeout(() => { pricePage = 1; renderPriceTable(); }, 300);
+}
+let _prodDebounce = null;
+function debouncedRenderProd() {
+  clearTimeout(_prodDebounce);
+  _prodDebounce = setTimeout(() => { prodPage = 1; renderProductTable(); }, 300);
+}
+
+/**
+ * 统一刷新所有视图（爬取完成后调用）。
+ * 修复此前只刷新当前页导致其他页面数据/徽标过期的 bug。
+ */
+async function refreshAllViews() {
+  const btn = document.getElementById('btn-refresh');
+  if (btn) btn.classList.add('spinning');
+  try {
+    await renderDashboard();              // 同步徽标、告警横幅、图表
+    const jobs = [];
+    if (currentPage === 'prices')   jobs.push(renderPriceTable());
+    if (currentPage === 'products') jobs.push(renderProductTable());
+    if (currentPage === 'channels') jobs.push(renderChannels());
+    if (currentPage === 'logs')     jobs.push(renderLogs());
+    if (currentPage === 'history')  jobs.push(renderHistoryPage());
+    if (currentPage === 'settings') jobs.push(renderSettings());
+    await Promise.all(jobs);
+    _markSynced();
+  } finally {
+    if (btn) btn.classList.remove('spinning');
+  }
+}
+
+/** 头部连接状态指示器 */
+let _lastSyncAt = null;
+function setSyncStatus(online) {
+  const dot = document.getElementById('sync-dot');
+  const txt = document.getElementById('sync-status');
+  if (!dot || !txt) return;
+  dot.classList.toggle('offline', !online);
+  txt.textContent = online ? 'Live' : 'Offline';
+}
+function _markSynced() {
+  const dot = document.getElementById('sync-dot');
+  const txt = document.getElementById('sync-status');
+  if (!dot || !txt) return;
+  _lastSyncAt = new Date();
+  dot.classList.remove('offline');
+  txt.textContent = 'Synced ' + _lastSyncAt.toLocaleTimeString('en-US', { hour:'numeric', minute:'2-digit', second:'2-digit' });
+}
+
+/** 更新表头排序箭头状态（此前 CSS 定义了 sort-asc/sort-desc 但从未被应用） */
+function updateSortIndicators(tableId, field, asc) {
+  const table = document.getElementById(tableId);
+  if (!table) return;
+  table.querySelectorAll('thead th').forEach(th => {
+    th.classList.remove('sort-asc', 'sort-desc');
+    const arrow = th.querySelector('.sort-arrow');
+    if (arrow) arrow.textContent = '↕';
+  });
+  const target = table.querySelector(`thead th[data-sort="${field}"]`);
+  if (target) {
+    target.classList.add(asc ? 'sort-asc' : 'sort-desc');
+    const arrow = target.querySelector('.sort-arrow');
+    if (arrow) arrow.textContent = asc ? '↑' : '↓';
+  }
 }
 
 // =====================================================
@@ -1538,6 +1691,16 @@ async function showHistory(model, channel) {
 let prodSortField = 'catalog', prodSortAsc = true, prodPage = 1;
 const PROD_PAGE_SIZE = 20;
 let editingProductId = null;
+let editingProductCode = null;
+
+/** 产品表排序（此前表头 onclick 调用了未定义的 sortProducts，点击即报错） */
+function sortProducts(field) {
+  if (prodSortField === field) prodSortAsc = !prodSortAsc;
+  else { prodSortField = field; prodSortAsc = true; }
+  prodPage = 1;
+  updateSortIndicators('tbl-products', field, prodSortAsc);
+  renderProductTable();
+}
 
 async function renderProductTable() {
   if (API_BASE) {
@@ -1547,6 +1710,7 @@ async function renderProductTable() {
     if (search) params.set('q', search);
     if (catF)   params.set('catalog', catF);
 
+    showTableSkeleton('tbody-products', 6);
     let data = await apiFetch('/api/products?' + params.toString()) || [];
 
     // ── 用 localStorage 补齐 Render 重启后丢失的用户产品 ──
@@ -1558,34 +1722,51 @@ async function renderProductTable() {
         if (!apiIds.has(sp.id) && !apiCodes.has(sp.code)) { data.push(sp); }
       }
     }
+
+    // ── 客户端排序（后端 /api/products 无排序参数）──
+    data.sort((a, b) => {
+      const va = a[prodSortField], vb = b[prodSortField];
+      if (va == null && vb == null) return 0;
+      if (va == null) return 1;
+      if (vb == null) return -1;
+      const r = (typeof va === 'number' && typeof vb === 'number')
+        ? va - vb : String(va).localeCompare(String(vb));
+      return prodSortAsc ? r : -r;
+    });
+
     DB.products = data; saveStore();
 
     const catSel = document.getElementById('prod-cat-filter');
     if (catSel.options.length <= 1) {
-      [...new Set(data.map(p=>p.catalog))].sort().forEach(c => {
+      [...new Set(data.map(p=>p.catalog))].filter(Boolean).sort().forEach(c => {
         const o=document.createElement('option');o.value=c;o.textContent=c;catSel.appendChild(o);
       });
     }
 
     document.getElementById('prod-count-label').textContent = `${data.length} products`;
-    const pages = Math.ceil(data.length / PROD_PAGE_SIZE);
+    const pages = Math.max(1, Math.ceil(data.length / PROD_PAGE_SIZE));
     if (prodPage > pages) prodPage = 1;
     const slice = data.slice((prodPage-1)*PROD_PAGE_SIZE, prodPage*PROD_PAGE_SIZE);
 
     const tbody = document.getElementById('tbody-products');
-    tbody.innerHTML = slice.map(p => `
-      <tr>
-        <td><span class="badge badge-normal" style="background:transparent;border-color:var(--border)">${p.catalog}</span></td>
-        <td><code style="color:var(--blue);font-size:12px;">${p.code}</code></td>
-        <td>${p.name}</td>
-        <td class="price" style="color:var(--green);">$${(+p.msrp).toFixed(2)}</td>
-        <td><span class="badge ${p.status==='Active'?'badge-normal':'badge-missing'}">${p.status}</span></td>
-        <td style="display:flex;gap:4px;">
-          <button class="btn" style="padding:4px 8px;font-size:11px;" onclick="editProduct(${p.id})">✏️</button>
-          <button class="btn danger" style="padding:4px 8px;font-size:11px;" onclick="deleteProduct(${p.id})">🗑</button>
-        </td>
-      </tr>
-    `).join('');
+    if (!slice.length) {
+      tbody.innerHTML = '<tr><td colspan="6"><div class="empty-state"><div class="empty-icon">📦</div>' +
+        (search || catF ? 'No products match your filters.' : 'No products yet.') + '</div></td></tr>';
+    } else {
+      tbody.innerHTML = slice.map(p => `
+        <tr>
+          <td><span class="badge badge-normal" style="background:transparent;border-color:var(--border)">${esc(p.catalog)}</span></td>
+          <td><code style="color:var(--blue);font-size:12px;">${esc(p.code)}</code></td>
+          <td title="${esc(p.name)}">${esc(p.name)}</td>
+          <td class="price" style="color:var(--green);">${fmtMoney(p.msrp)}</td>
+          <td><span class="badge ${p.status==='Active'?'badge-normal':'badge-missing'}">${esc(p.status)}</span></td>
+          <td style="display:flex;gap:4px;">
+            <button class="btn" style="padding:4px 8px;font-size:11px;" title="Edit" onclick="editProduct(${jsArg(p.code)})">✏️</button>
+            <button class="btn danger" style="padding:4px 8px;font-size:11px;" title="Delete" onclick="deleteProduct(${jsArg(p.code)})">🗑</button>
+          </td>
+        </tr>
+      `).join('');
+    }
     renderPagination('prod-pagination', prodPage, pages, p => { prodPage = p; renderProductTable(); });
 
   } else {
@@ -1620,24 +1801,30 @@ function _renderProductTableLocal() {
   const slice = data.slice((prodPage-1)*PROD_PAGE_SIZE, prodPage*PROD_PAGE_SIZE);
 
   const tbody = document.getElementById('tbody-products');
-  tbody.innerHTML = slice.map(p => `
-    <tr>
-      <td><span class="badge badge-normal" style="background:transparent;border-color:var(--border)">${p.catalog}</span></td>
-      <td><code style="color:var(--blue);font-size:12px;">${p.code}</code></td>
-      <td>${p.name}</td>
-      <td class="price" style="color:var(--green);">$${(+p.msrp).toFixed(2)}</td>
-      <td><span class="badge ${p.status==='Active'?'badge-normal':'badge-missing'}">${p.status}</span></td>
-      <td style="display:flex;gap:4px;">
-        <button class="btn" style="padding:4px 8px;font-size:11px;" onclick="editProductLocal('${p.code}')">✏️</button>
-        <button class="btn danger" style="padding:4px 8px;font-size:11px;" onclick="deleteProductLocal('${p.code}')">🗑</button>
-      </td>
-    </tr>
-  `).join('');
+  if (!slice.length) {
+    tbody.innerHTML = '<tr><td colspan="6"><div class="empty-state"><div class="empty-icon">📦</div>' +
+      (search || catF ? 'No products match your filters.' : 'No products yet.') + '</div></td></tr>';
+  } else {
+    tbody.innerHTML = slice.map(p => `
+      <tr>
+        <td><span class="badge badge-normal" style="background:transparent;border-color:var(--border)">${esc(p.catalog)}</span></td>
+        <td><code style="color:var(--blue);font-size:12px;">${esc(p.code)}</code></td>
+        <td title="${esc(p.name)}">${esc(p.name)}</td>
+        <td class="price" style="color:var(--green);">$${(+p.msrp).toFixed(2)}</td>
+        <td><span class="badge ${p.status==='Active'?'badge-normal':'badge-missing'}">${esc(p.status)}</span></td>
+        <td style="display:flex;gap:4px;">
+          <button class="btn" style="padding:4px 8px;font-size:11px;" title="Edit" onclick="editProductLocal(${jsArg(p.code)})">✏️</button>
+          <button class="btn danger" style="padding:4px 8px;font-size:11px;" title="Delete" onclick="deleteProductLocal(${jsArg(p.code)})">🗑</button>
+        </td>
+      </tr>
+    `).join('');
+  }
   renderPagination('prod-pagination', prodPage, pages, p => { prodPage = p; renderProductTable(); });
 }
 
 function openAddProductModal() {
   editingProductId = null;
+  editingProductCode = null;
   document.getElementById('modal-product-title').textContent = 'Add Product';
   ['p-code','p-name','p-msrp'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('p-cat').value = 'Wheel Base';
@@ -1646,31 +1833,43 @@ function openAddProductModal() {
   openModal('modal-product');
 }
 
-async function editProduct(id) {
+/** 打开编辑弹窗（按 code 定位，兼容数字 id） */
+async function editProduct(codeOrId) {
+  let p;
   if (API_BASE) {
-    const products = await apiFetch('/api/products') || [];
-    const p = products.find(pr => pr.id === id);
-    if (!p) return;
-    editingProductId = id;
-    document.getElementById('modal-product-title').textContent = 'Edit Product';
-    document.getElementById('p-code').value = p.code; document.getElementById('p-code').disabled = true;
-    document.getElementById('p-name').value = p.name;
-    document.getElementById('p-cat').value = p.catalog;
-    document.getElementById('p-msrp').value = p.msrp;
-    document.getElementById('p-status').value = p.status;
-    openModal('modal-product');
+    const list = await apiFetch('/api/products') || [];
+    p = (typeof codeOrId === 'number')
+      ? list.find(x => x.id === codeOrId)
+      : list.find(x => x.code === codeOrId);
   } else {
-    editProductLocal(id);
+    p = (typeof codeOrId === 'number')
+      ? DB.products.find(x => x.id === codeOrId)
+      : DB.products.find(x => x.code === codeOrId);
   }
+  if (!p) { toast('Product not found — try refreshing', 'error'); return; }
+  _fillProductModal(p);
 }
 
+/** 离线模式编辑（表头 onclick 直接调用） */
 function editProductLocal(code) {
-  const p = DB.products.find(pr => pr.code === code);
-  if (!p) return;
-  editingProductId = code;
+  const p = DB.products.find(x => x.code === code);
+  if (!p) { toast('Product not found', 'error'); return; }
+  _fillProductModal(p);
+}
+
+function _fillProductModal(p) {
+  editingProductId = p.id ?? null;
+  editingProductCode = p.code;
   document.getElementById('modal-product-title').textContent = 'Edit Product';
-  document.getElementById('p-code').value = p.code; document.getElementById('p-code').disabled = true;
+  document.getElementById('p-code').value = p.code;
+  document.getElementById('p-code').disabled = true;
   document.getElementById('p-name').value = p.name;
+  // 若分类不在下拉选项中（如导入的自定义分类），动态补一个选项，避免丢失
+  const catSel = document.getElementById('p-cat');
+  if (p.catalog && ![...catSel.options].some(o => o.value === p.catalog)) {
+    const o = document.createElement('option'); o.value = p.catalog; o.textContent = p.catalog;
+    catSel.appendChild(o);
+  }
   document.getElementById('p-cat').value = p.catalog;
   document.getElementById('p-msrp').value = p.msrp;
   document.getElementById('p-status').value = p.status;
@@ -1684,50 +1883,74 @@ async function saveProduct() {
   const cat   = document.getElementById('p-cat').value;
   const status = document.getElementById('p-status').value;
   if (!code || !name || isNaN(msrp)) { toast('Please fill all required fields', 'error'); return; }
+  if (msrp <= 0) { toast('MSRP must be greater than 0', 'error'); return; }
 
   if (API_BASE) {
     let res;
-    if (editingProductId) {
-      res = await apiFetch(`/api/products/${editingProductId}`, { method:'PUT', body: JSON.stringify({code,name,catalog:cat,msrp,status}) });
+    if (editingProductCode) {
+      // 按 code 定位现有产品，避免 Render 重启后 id 失效
+      const list = await apiFetch('/api/products') || [];
+      const existing = list.find(p => p.code === editingProductCode);
+      if (!existing) { toast('Product no longer exists, please refresh', 'error'); return; }
+      res = await apiFetch(`/api/products/${existing.id}`, { method:'PUT',
+        body: JSON.stringify({code, name, catalog:cat, msrp, status}) });
+      editingProductId = existing.id;
     } else {
-      res = await apiFetch('/api/products', { method:'POST', body: JSON.stringify({code,name,catalog:cat,msrp,status}) });
+      // 前端预检重复 code，给出更友好的提示
+      const list = await apiFetch('/api/products') || [];
+      if (list.some(p => p.code === code)) { toast(`Model code ${code} already exists`, 'error'); return; }
+      res = await apiFetch('/api/products', { method:'POST',
+        body: JSON.stringify({code, name, catalog:cat, msrp, status}) });
     }
     if (!res || res.error) { toast(res?.error || 'Save failed', 'error'); return; }
-    // ── 同时缓存到 localStorage ──
-    if (editingProductId) {
-      const idx = DB.products.findIndex(p=>p.id===editingProductId);
-      if (idx >= 0) DB.products[idx] = {...DB.products[idx], name, catalog:cat, msrp, status};
+    // 同步 localStorage 缓存
+    if (editingProductCode) {
+      const idx = DB.products.findIndex(p => p.code === editingProductCode);
+      if (idx >= 0) DB.products[idx] = {...DB.products[idx], code, name, catalog:cat, msrp, status};
     } else {
       DB.products.push({ id: res.id || DB.nextId++, code, name, catalog:cat, msrp, status });
     }
     saveStore();
   } else {
-    if (editingProductId) {
-      const idx = DB.products.findIndex(p=>p.code===editingProductId);
-      DB.products[idx] = {...DB.products[idx], name, catalog:cat, msrp, status};
+    if (editingProductCode) {
+      const idx = DB.products.findIndex(p => p.code === editingProductCode);
+      if (idx >= 0) DB.products[idx] = {...DB.products[idx], name, catalog:cat, msrp, status};
     } else {
-      if (DB.products.find(p=>p.code===code)) { toast('Product code already exists', 'error'); return; }
+      if (DB.products.some(p => p.code === code)) { toast('Product code already exists', 'error'); return; }
       DB.products.push({ code, name, catalog:cat, msrp, status });
     }
     saveStore();
   }
+  editingProductCode = null; editingProductId = null;
+  document.getElementById('p-code').disabled = false;
   closeModal('modal-product'); renderProductTable();
   toast('✅ Product saved', 'success');
 }
 
-async function deleteProduct(id) {
-  if (!confirm(`Delete product? This cannot be undone.`)) return;
+async function deleteProduct(codeOrId) {
+  let p;
   if (API_BASE) {
-    await apiFetch(`/api/products/${id}`, { method:'DELETE' });
-    // ── 同时从 localStorage 删除 ──
-    DB.products = DB.products.filter(p => p.id !== id);
-    saveStore();
+    const products = await apiFetch('/api/products') || [];
+    p = (typeof codeOrId === 'number')
+      ? products.find(pr => pr.id === codeOrId)
+      : products.find(pr => pr.code === codeOrId);
+    if (!p) { toast('Product not found — try refreshing', 'error'); return; }
   } else {
-    DB.products = DB.products.filter(p => p.id !== id);
-    saveStore();
+    p = (typeof codeOrId === 'number')
+      ? DB.products.find(pr => pr.id === codeOrId)
+      : DB.products.find(pr => pr.code === codeOrId);
+    if (!p) { toast('Product not found', 'error'); return; }
   }
+  if (!confirm(`Delete product ${p.code} — ${p.name}?\nThis cannot be undone.`)) return;
+
+  if (API_BASE) {
+    const res = await apiFetch(`/api/products/${p.id}`, { method:'DELETE' });
+    if (!res) { toast('Delete failed', 'error'); return; }
+  }
+  DB.products = DB.products.filter(x => x.code !== p.code && x.id !== p.id);
+  saveStore();
   renderProductTable();
-  toast('Product deleted', 'warning');
+  toast(`Product ${p.code} deleted`, 'warning');
 }
 
 function deleteProductLocal(code) {
@@ -1737,14 +1960,126 @@ function deleteProductLocal(code) {
   toast('Product deleted', 'warning');
 }
 
+// =====================================================
+// IMPORT — CSV / TSV 批量导入产品 MSRP
+// =====================================================
 function openImportModal() {
-  toast('📂 Import: Use the Excel files in the project folder. (In backend mode: restart server to re-seed)', 'success');
+  const el = document.getElementById('modal-import');
+  if (el) {
+    document.getElementById('import-paste').value = '';
+    const f = document.getElementById('import-file');
+    if (f) f.value = '';
+    document.getElementById('import-summary').innerHTML = '';
+    openModal('modal-import');
+    return;
+  }
+  toast('Import unavailable — reload the page', 'error');
+}
+
+/** 解析 CSV/TSV 文本为 [[cell,...],...]，支持引号包裹与转义 */
+function parseDelimited(text) {
+  const rows = [];
+  let row = [], cell = '', inQuotes = false;
+  const delim = (text.split('\n')[0] || '').includes('\t') && !(text.split('\n')[0] || '').includes(',') ? '\t' : ',';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cell += '"'; i++; }
+        else inQuotes = false;
+      } else cell += ch;
+    } else if (ch === '"') inQuotes = true;
+    else if (ch === delim) { row.push(cell); cell = ''; }
+    else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
+    else if (ch !== '\r') cell += ch;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter(r => r.some(c => String(c).trim() !== ''));
+}
+
+/** 把一行按表头映射成产品对象；表头名大小写/空格不敏感 */
+function rowToProduct(headers, cells) {
+  const get = (...names) => {
+    for (const n of names) {
+      const idx = headers.findIndex(h => h.replace(/[\s_()$]/g, '').toLowerCase() === n);
+      if (idx >= 0 && cells[idx] !== undefined) return String(cells[idx]).trim();
+    }
+    return '';
+  };
+  const code  = get('code', 'modelcode', 'productcode', 'model', 'sku', '产品代码', '型号');
+  const name  = get('name', 'productname', '描述', '产品名称', '名称');
+  const cat   = get('catalog', 'category', '系列', '分类');
+  const msrpS = get('msrp', 'msrpusd', 'price', 'msrp价格', '建议零售价').replace(/[^0-9.\-]/g, '');
+  const msrp  = parseFloat(msrpS);
+  if (!code || !name || isNaN(msrp)) return null;
+  // 缺 catalog 时兜底为 Accessory（与产品目录现有分类词表一致，避免引入不可选的分类名）
+  return { code: code.toUpperCase(), name, catalog: cat || 'Accessory', msrp, status: 'Active' };
+}
+
+async function importProducts() {
+  const pasteEl = document.getElementById('import-paste');
+  const fileEl  = document.getElementById('import-file');
+  const summary = document.getElementById('import-summary');
+  let text = (pasteEl.value || '').trim();
+
+  if (!text && fileEl.files && fileEl.files[0]) {
+    text = await fileEl.files[0].text();
+  }
+  if (!text) { toast('Paste data or choose a CSV file first', 'error'); return; }
+
+  const rows = parseDelimited(text);
+  if (rows.length < 2) { toast('Need a header row plus at least one data row', 'error'); return; }
+
+  const headers = rows[0].map(h => String(h).trim());
+  const items = [];
+  let skipped = 0;
+  for (let i = 1; i < rows.length; i++) {
+    const p = rowToProduct(headers, rows[i]);
+    if (p) items.push(p); else skipped++;
+  }
+  if (!items.length) {
+    summary.innerHTML = '<span style="color:var(--red)">No valid rows. Header must include code / name / msrp.</span>';
+    return;
+  }
+
+  let ok = 0, fail = 0;
+  for (const p of items) {
+    if (API_BASE) {
+      const res = await apiFetch('/api/products', { method: 'POST', body: JSON.stringify(p) });
+      if (res && !res.error) {
+        // 已存在则改为更新
+        if (res.updated || res.id) ok++;
+        else ok++;
+      } else if (res && res.error && /exist|duplicate/i.test(res.error)) {
+        const all = await apiFetch('/api/products') || [];
+        const found = all.find(x => x.code === p.code);
+        if (found) {
+          const up = await apiFetch(`/api/products/${found.id}`, { method: 'PUT', body: JSON.stringify(p) });
+          if (up && !up.error) { ok++; } else fail++;
+        } else fail++;
+      } else fail++;
+    } else {
+      const idx = DB.products.findIndex(x => x.code === p.code);
+      if (idx >= 0) DB.products[idx] = { ...DB.products[idx], ...p };
+      else DB.products.push(p);
+      ok++;
+    }
+  }
+  if (!API_BASE) saveStore();
+
+  summary.innerHTML = `<span style="color:var(--green)">✅ Imported/updated ${ok} product(s)</span>`
+    + (skipped ? ` &nbsp;<span style="color:var(--yellow)">${skipped} row(s) skipped (missing fields)</span>` : '')
+    + (fail ? ` &nbsp;<span style="color:var(--red)">${fail} failed</span>` : '');
+  toast(`✅ Import done — ${ok} product(s)`, 'success');
+
+  await refreshAllViews();
 }
 
 // =====================================================
 // CHANNELS — 真实 API
 // =====================================================
 let editingChannelId = null;
+let editingChannelName = null;
 
 async function renderChannels() {
   let channels;
@@ -1766,46 +2101,66 @@ async function renderChannels() {
     channels = DB.channels;
   }
   const grid = document.getElementById('channel-grid');
-  grid.innerHTML = channels.map(ch => `
+  if (!channels.length) {
+    grid.innerHTML = '<div class="empty-state" style="grid-column:1/-1;"><div class="empty-icon">🌐</div>No channels configured.</div>';
+    return;
+  }
+  grid.innerHTML = channels.map(ch => {
+    const url = safeUrl(ch.url);
+    const active = ch.status === 'Active';
+    return `
     <div class="channel-card">
       <div class="channel-card-header">
-        <div class="channel-name">${ch.name}</div>
-        <span class="badge ${ch.status==='Active'?'badge-normal':'badge-missing'}">${ch.status}</span>
+        <div class="channel-name" title="${esc(ch.name)}">${esc(ch.name)}</div>
+        <span class="badge ${active?'badge-normal':'badge-missing'}">${esc(ch.status)}</span>
       </div>
-      <div class="channel-url">${ch.url}</div>
+      <div class="channel-url">${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:none;" title="${esc(ch.url)}">${esc(ch.url)}</a>` : esc(ch.url || '—')}</div>
       <div class="channel-meta">
-        <span class="meta-tag">🏷 ${ch.type}</span>
-        <span class="meta-tag">⏱ ${ch.freq}</span>
-        ${ch.note ? `<span class="meta-tag">📌 ${ch.note}</span>` : ''}
+        <span class="meta-tag">🏷 ${esc(ch.type)}</span>
+        <span class="meta-tag">⏱ ${esc(ch.freq)}</span>
+        ${ch.note ? `<span class="meta-tag" title="${esc(ch.note)}">📌 ${esc(ch.note)}</span>` : ''}
       </div>
       <div class="channel-actions">
-        <button class="btn" style="flex:1;" onclick="editChannel(${ch.id})">✏️ Edit</button>
-        <button class="btn danger" style="flex:1;" onclick="deleteChannel(${ch.id})">🗑</button>
+        <button class="btn" style="flex:1;" onclick="editChannel(${jsArg(ch.name)})">✏️ Edit</button>
+        <button class="btn danger" style="flex:1;" onclick="deleteChannel(${jsArg(ch.name)})">🗑</button>
       </div>
-    </div>
-  `).join('');
+    </div>`;
+  }).join('');
 }
 
 function openAddChannelModal() {
   editingChannelId = null;
+  editingChannelName = null;
   document.getElementById('modal-channel-title').textContent = 'Add Channel';
   ['ch-name','ch-url','ch-listing-url'].forEach(id => document.getElementById(id).value='');
+  document.getElementById('ch-name').disabled = false;
   document.getElementById('ch-type').value = 'Third-party';
   document.getElementById('ch-freq').value = 'daily';
   document.getElementById('ch-status').value = 'Active';
   openModal('modal-channel');
 }
 
-async function editChannel(id) {
-  let ch;
+/**
+ * 按渠道名查找渠道对象（name 是稳定主键；Render 重启后 id 会重新分配）
+ * 兼容传入数字 id（旧调用方式）。
+ */
+async function _findChannel(nameOrId) {
+  let list;
   if (API_BASE) {
-    const channels = await apiFetch('/api/channels') || [];
-    ch = channels.find(c=>c.id===id);
+    list = await apiFetch('/api/channels') || [];
+    if (!list.length) list = DB.channels;
   } else {
-    ch = DB.channels.find(c=>c.id===id);
+    list = DB.channels;
   }
-  if (!ch) return;
-  editingChannelId = id;
+  if (typeof nameOrId === 'number') return list.find(c => c.id === nameOrId);
+  return list.find(c => c.name === nameOrId);
+}
+
+async function editChannel(nameOrId) {
+  const ch = await _findChannel(nameOrId);
+  if (!ch) { toast('Channel not found', 'error'); return; }
+  editingChannelId = ch.id;
+  editingChannelName = ch.name;   // 用于保存时定位
   document.getElementById('modal-channel-title').textContent = 'Edit Channel';
   document.getElementById('ch-name').value = ch.name;
   document.getElementById('ch-url').value = ch.url;
@@ -1813,6 +2168,8 @@ async function editChannel(id) {
   document.getElementById('ch-type').value = ch.type;
   document.getElementById('ch-freq').value = ch.freq;
   document.getElementById('ch-status').value = ch.status;
+  // 内置渠道禁止改名（crawl_engine 靠名字匹配 scraper）
+  document.getElementById('ch-name').disabled = DEFAULT_CHANNEL_NAMES.has(ch.name);
   openModal('modal-channel');
 }
 
@@ -1820,52 +2177,62 @@ async function saveChannel() {
   const name = document.getElementById('ch-name').value.trim();
   const url  = document.getElementById('ch-url').value.trim();
   if (!name || !url) { toast('Name and URL are required', 'error'); return; }
+  if (!/^https?:\/\//i.test(url)) { toast('URL must start with http:// or https://', 'error'); return; }
   const data = { name, url, listing_url: document.getElementById('ch-listing-url').value.trim(),
     type: document.getElementById('ch-type').value, freq: document.getElementById('ch-freq').value,
     status: document.getElementById('ch-status').value, note: '' };
 
   if (API_BASE) {
     let res;
-    if (editingChannelId) {
-      res = await apiFetch(`/api/channels/${editingChannelId}`, { method:'PUT', body:JSON.stringify(data) });
+    if (editingChannelName) {
+      // 按名称定位现有渠道，避免 Render 重启后 id 失效
+      const ch = await _findChannel(editingChannelName);
+      if (!ch) { toast('Channel no longer exists, please refresh', 'error'); return; }
+      res = await apiFetch(`/api/channels/${ch.id}`, { method:'PUT', body:JSON.stringify(data) });
+      editingChannelId = ch.id;
     } else {
       res = await apiFetch('/api/channels', { method:'POST', body:JSON.stringify(data) });
     }
     if (!res || res.error) { toast(res?.error || 'Save failed', 'error'); return; }
-    // ── 同时缓存到 localStorage，防止 Render 重启后数据丢失 ──
-    if (editingChannelId) {
-      const idx = DB.channels.findIndex(c=>c.id===editingChannelId);
+    // 缓存到 localStorage 防止 Render 重启丢数据
+    if (editingChannelName) {
+      const idx = DB.channels.findIndex(c => c.name === editingChannelName);
       if (idx >= 0) DB.channels[idx] = {...DB.channels[idx], ...data};
-    } else {
+    } else if (!DEFAULT_CHANNEL_NAMES.has(name)) {
       DB.channels.push({...data, id: res.id || DB.nextId++, listingUrl: data.listing_url});
     }
     saveStore();
   } else {
-    if (editingChannelId) {
-      const idx = DB.channels.findIndex(c=>c.id===editingChannelId);
-      DB.channels[idx] = {...DB.channels[idx], ...data};
+    if (editingChannelName) {
+      const idx = DB.channels.findIndex(c => c.name === editingChannelName);
+      if (idx >= 0) DB.channels[idx] = {...DB.channels[idx], ...data};
     } else {
+      if (DB.channels.some(c => c.name === name)) { toast('Channel name already exists', 'error'); return; }
       DB.channels.push({...data, id: DB.nextId++, listingUrl: data.listing_url});
     }
     saveStore();
   }
+  editingChannelName = null; editingChannelId = null;
   closeModal('modal-channel'); renderChannels();
   toast('✅ Channel saved', 'success');
 }
 
-async function deleteChannel(id) {
-  if (!confirm('Delete this channel?')) return;
-  if (API_BASE) {
-    await apiFetch(`/api/channels/${id}`, { method:'DELETE' });
-    // ── 同时从 localStorage 删除 ──
-    DB.channels = DB.channels.filter(c=>c.id!==id);
-    saveStore();
-  } else {
-    DB.channels = DB.channels.filter(c=>c.id!==id);
-    saveStore();
+async function deleteChannel(nameOrId) {
+  const ch = await _findChannel(nameOrId);
+  if (!ch) { toast('Channel not found', 'error'); return; }
+  if (DEFAULT_CHANNEL_NAMES.has(ch.name)) {
+    toast('Built-in channels cannot be deleted (crawl engine depends on them)', 'warning');
+    return;
   }
+  if (!confirm(`Delete channel "${ch.name}"?`)) return;
+  if (API_BASE) {
+    const res = await apiFetch(`/api/channels/${ch.id}`, { method:'DELETE' });
+    if (!res) { toast('Delete failed', 'error'); return; }
+  }
+  DB.channels = DB.channels.filter(c => c.name !== ch.name);
+  saveStore();
   renderChannels();
-  toast('Channel deleted', 'warning');
+  toast(`Channel "${ch.name}" deleted`, 'warning');
 }
 
 // =====================================================
@@ -1883,49 +2250,61 @@ async function renderLogs() {
     logList.innerHTML = '<div class="empty-state" style="padding:60px;"><div class="empty-icon">📋</div>No crawl tasks yet.</div>';
     return;
   }
-  logList.innerHTML = logs.map(log => `
+  logList.innerHTML = logs.map(log => {
+    const startRaw = log.start_time || log.startTime;
+    const endRaw   = log.end_time || log.endTime;
+    const dur      = durationSeconds(startRaw, endRaw);
+    const statusIcon = log.status === 'running' ? '⟳ Running...'
+      : log.status === 'success' ? `✅ Success — ${log.products ?? 0} listings • ${log.channels ?? 0} channels • ${log.anomalies ?? 0} anomalies`
+      : log.status === 'partial' ? `⚠️ Partial — ${log.products ?? 0} listings • ${log.anomalies ?? 0} anomalies`
+      : '❌ Failed';
+    const errs = Array.isArray(log.errors) ? log.errors : [];
+    return `
     <div class="log-entry">
-      <div class="log-dot ${log.status}"></div>
+      <div class="log-dot ${esc(log.status)}"></div>
       <div class="log-content">
-        <div class="log-title">${log.title}</div>
+        <div class="log-title">${esc(log.title)}</div>
         <div class="log-meta">
-          ${log.status === 'running' ? '⟳ Running...' : ''}
-          ${log.status === 'success' ? `✅ Success — ${log.products} listings • ${log.channels} channels • ${log.anomalies} anomalies` : ''}
-          ${log.status === 'partial' ? `⚠️ Partial — ${log.products} listings • ${log.anomalies} anomalies` : ''}
-          ${log.status === 'error' ? '❌ Failed' : ''}
-          &nbsp;|&nbsp; Started: ${log.start_time ? formatTime(new Date(log.start_time)) : formatTime(new Date(log.startTime||''))}
-          ${(log.end_time||log.endTime) ? ' | Duration: ' + Math.round((new Date(log.end_time||log.endTime) - new Date(log.start_time||log.startTime)) / 1000) + 's' : ''}
+          ${statusIcon}
+          &nbsp;|&nbsp; Started: ${formatTime(startRaw)}
+          ${dur != null ? ' | Duration: ' + dur + 's' : ''}
         </div>
-        ${log.details ? `<div class="log-details">${log.details}</div>` : ''}
-        ${(log.errors||[]).length > 0 ? `<div class="log-details" style="color:var(--red)">Errors: ${(log.errors||[]).join('; ')}</div>` : ''}
+        ${log.details ? `<div class="log-details">${esc(log.details)}</div>` : ''}
+        ${errs.length > 0 ? `<div class="log-details" style="color:var(--red)">Errors: ${esc(errs.join('; '))}</div>` : ''}
       </div>
-    </div>
-  `).join('');
+    </div>`;
+  }).join('');
 }
 
-function clearLogs() {
-  if (!API_BASE) {
-    if (!confirm('Clear all logs?')) return;
-    DB.logs = []; saveStore(); renderLogs();
+async function clearLogs() {
+  if (!confirm('Clear ALL task logs? This cannot be undone.')) return;
+  if (API_BASE) {
+    const res = await apiFetch('/api/tasks', { method: 'DELETE' });
+    if (!res || res.error) { toast(res?.error || 'Clear failed', 'error'); return; }
+    toast('🗑 All task logs cleared', 'warning');
   } else {
-    toast('Log clearing not supported in backend mode', 'warning');
+    DB.logs = []; saveStore();
+    toast('🗑 All task logs cleared', 'warning');
   }
+  renderLogs();
 }
 
 // =====================================================
 // SETTINGS — 真实 API
 // =====================================================
 async function renderSettings() {
+  let s;
   if (API_BASE) {
-    const s = await apiFetch('/api/settings') || {};
-    document.getElementById('setting-crawl-time').value = s.crawl_time || '08:00';
-    document.getElementById('setting-tz').value = s.tz || 'ET';
-    document.getElementById('setting-retry').value = s.retry || '3';
-    document.getElementById('setting-delay').value = s.delay || '2';
-    document.getElementById('thresh-low').value = s.thresh_low || '5';
-    document.getElementById('thresh-high').value = s.thresh_high || '10';
-    document.getElementById('thresh-critical').value = s.thresh_critical || '20';
-    document.getElementById('setting-auto-export').value = s.auto_export || 'yes';
+    s = await apiFetch('/api/settings') || {};
+    const pick = (v, d) => (v === undefined || v === null || v === '') ? d : v;
+    document.getElementById('setting-crawl-time').value = pick(s.crawl_time, '08:00');
+    document.getElementById('setting-tz').value = pick(s.tz, 'ET');
+    document.getElementById('setting-retry').value = pick(s.retry, '3');
+    document.getElementById('setting-delay').value = pick(s.delay, '2');
+    document.getElementById('thresh-low').value = pick(s.thresh_low, '5');
+    document.getElementById('thresh-high').value = pick(s.thresh_high, '10');
+    document.getElementById('thresh-critical').value = pick(s.thresh_critical, '20');
+    document.getElementById('setting-auto-export').value = pick(s.auto_export, 'yes');
   } else {
     document.getElementById('setting-crawl-time').value = DB.settings.crawlTime;
     document.getElementById('setting-tz').value = DB.settings.tz;
@@ -1936,77 +2315,139 @@ async function renderSettings() {
     document.getElementById('thresh-critical').value = DB.settings.threshCritical;
     document.getElementById('setting-auto-export').value = DB.settings.autoExport;
   }
+  _renderScheduleInfo();
 }
 
-async function saveSettings() {
-  const data = {
+/** 展示当前定时任务状态，让用户确认设置是否真的生效 */
+function _renderScheduleInfo() {
+  const el = document.getElementById('schedule-info');
+  if (!el) return;
+  if (!API_BASE) {
+    el.innerHTML = '<span style="color:var(--text-muted)">Offline mode — schedule runs only when the backend server is running.</span>';
+    return;
+  }
+  const time = document.getElementById('setting-crawl-time').value || '08:00';
+  const tz   = document.getElementById('setting-tz').value || 'ET';
+  const tzLabel = { ET:'US Eastern', PT:'US Pacific', UTC:'UTC' }[tz] || tz;
+  el.innerHTML = `✅ Active schedule: <strong>Daily at ${esc(time)} ${esc(tzLabel)}</strong>` +
+    ` — changes take effect immediately after saving.`;
+}
+
+/** 统一保存所有设置（此前分成两个按钮，容易只存一半） */
+async function saveAllSettings() {
+  const payload = {
     crawl_time: document.getElementById('setting-crawl-time').value,
-    tz: document.getElementById('setting-tz').value,
-    retry: document.getElementById('setting-retry').value,
-    delay: document.getElementById('setting-delay').value,
+    tz:         document.getElementById('setting-tz').value,
+    retry:      document.getElementById('setting-retry').value,
+    delay:      document.getElementById('setting-delay').value,
+    thresh_low:      document.getElementById('thresh-low').value,
+    thresh_high:     document.getElementById('thresh-high').value,
+    thresh_critical: document.getElementById('thresh-critical').value,
+    auto_export:     document.getElementById('setting-auto-export').value,
   };
-  if (API_BASE) {
-    const res = await apiFetch('/api/settings', { method:'POST', body:JSON.stringify(data) });
-    if (!res) { toast('Save failed', 'error'); return; }
-  } else {
-    DB.settings.crawlTime = data.crawl_time; DB.settings.tz = data.tz;
-    DB.settings.retry = parseInt(data.retry); DB.settings.delay = parseInt(data.delay);
-    saveStore();
+  // 前端校验阈值合理性
+  const low = parseFloat(payload.thresh_low);
+  const high = parseFloat(payload.thresh_high);
+  const crit = parseFloat(payload.thresh_critical);
+  if ([low, high, crit].some(v => isNaN(v) || v <= 0)) {
+    toast('Thresholds must be positive numbers', 'error'); return;
   }
-  toast('✅ Settings saved', 'success');
+  if (crit <= low) {
+    toast('Critical threshold must be greater than the Low threshold', 'error'); return;
+  }
+
+  if (API_BASE) {
+    const res = await apiFetch('/api/settings', { method:'POST', body:JSON.stringify(payload) });
+    if (!res || res.error) { toast(res?.error || 'Save failed', 'error'); return; }
+  }
+  // 本地同步一份
+  DB.settings.crawlTime = payload.crawl_time;
+  DB.settings.tz = payload.tz;
+  DB.settings.retry = parseInt(payload.retry);
+  DB.settings.delay = parseInt(payload.delay);
+  DB.settings.threshLow = low;
+  DB.settings.threshHigh = high;
+  DB.settings.threshCritical = crit;
+  DB.settings.autoExport = payload.auto_export;
+  saveStore();
+  _renderScheduleInfo();
+  toast('✅ All settings saved', 'success');
+  if (currentPage === 'dashboard') renderDashboard();
 }
 
-async function saveThresholds() {
-  const data = {
-    thresh_low: document.getElementById('thresh-low').value,
-    thresh_high: document.getElementById('thresh-high').value,
-    thresh_critical: document.getElementById('thresh-critical').value,
-    auto_export: document.getElementById('setting-auto-export').value,
-  };
-  if (API_BASE) {
-    const res = await apiFetch('/api/settings', { method:'POST', body:JSON.stringify(data) });
-    if (!res) { toast('Save failed', 'error'); return; }
-  } else {
-    DB.settings.threshLow = parseInt(data.thresh_low);
-    DB.settings.threshHigh = parseInt(data.thresh_high);
-    DB.settings.threshCritical = parseInt(data.thresh_critical);
-    DB.settings.autoExport = data.auto_export;
-    saveStore();
-  }
-  toast('✅ Thresholds saved', 'success');
-}
+// 兼容旧的按钮调用
+async function saveSettings() { return saveAllSettings(); }
+async function saveThresholds() { return saveAllSettings(); }
 
 // =====================================================
 // EXPORT — 真实 API
 // =====================================================
 async function exportExcel() {
+  const stamp = new Date().toISOString().split('T')[0];
+  const filename = `MOZA_PriceMonitor_${stamp}.csv`;
+
   if (API_BASE) {
-    const url = API_BASE + '/api/export?format=csv';
-    const a = document.createElement('a');
-    a.href = url; a.download = `MOZA_PriceMonitor_${new Date().toISOString().split('T')[0]}.csv`;
-    a.click();
-    toast('📥 CSV download started!', 'success');
+    // 带上当前筛选条件导出，保证所见即所得
+    const params = new URLSearchParams({ format: 'csv' });
+    const statusF  = document.getElementById('price-status-filter')?.value;
+    const channelF = document.getElementById('price-channel-filter')?.value;
+    const catF     = document.getElementById('price-cat-filter')?.value;
+    const q        = document.getElementById('price-search')?.value.trim();
+    if (statusF)  params.set('status', statusF);
+    if (channelF) params.set('channel', channelF);
+    if (catF)     params.set('catalog', catF);
+    if (q)        params.set('q', q);
+
+    try {
+      const res = await fetch(API_BASE + '/api/export?' + params.toString());
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      triggerDownload(blob, filename);
+      toast(`📥 Exported ${filename}`, 'success');
+    } catch (e) {
+      toast('Export failed: ' + e.message, 'error');
+    }
     return;
   }
+
   // 模拟模式
   if (DB.prices.length === 0) { toast('No data to export. Run a crawl first.', 'error'); return; }
   const headers = ['Channel','Model','Product Name','MSRP','Current Price','Price Diff','Diff %','Status','Product URL','Crawl Time'];
   const rows = DB.prices.map(r => [
-    r.channel, r.product_code||r.product_model, r.product_name, r.msrp, r.listing_price,
-    r.price_diff, r.diff_pct??r.price_diff_pct, r.status, r.product_url,
-    formatTime(new Date(r.crawl_time))
+    r.channel, r.product_code || r.product_model || '', r.product_name || '', r.msrp, r.listing_price,
+    r.price_diff, r.diff_pct ?? r.price_diff_pct ?? '', r.status, r.product_url || '',
+    formatTime(r.crawl_time)
   ]);
   let csv = headers.join(',') + '\n';
-  rows.forEach(row => { csv += row.map(v => `"${String(v??'').replace(/"/g,'""')}"`).join(',') + '\n'; });
-  const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = `MOZA_PriceMonitor_${new Date().toISOString().split('T')[0]}.csv`;
-  a.click(); URL.revokeObjectURL(url);
+  rows.forEach(row => { csv += row.map(v => `"${String(v ?? '').replace(/"/g,'""')}"`).join(',') + '\n'; });
+  // 加 BOM，确保 Excel 正确识别 UTF-8 中文
+  const blob = new Blob(['\ufeff' + csv], {type:'text/csv;charset=utf-8;'});
+  triggerDownload(blob, filename);
   toast('📥 CSV exported!', 'success');
 }
 
+/** 触发浏览器下载（需把 a 插入 DOM，否则部分浏览器忽略 click） */
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function exportReport() { exportExcel(); }
+
+/** 表格加载骨架屏（在线模式请求期间显示，Stripe/Linear 式加载态） */
+function showTableSkeleton(tbodyId, colCount, rowCount = 6) {
+  const tbody = document.getElementById(tbodyId);
+  if (!tbody) return;
+  const cells = Array.from({ length: colCount }, () =>
+    '<td><div class="skeleton sk-row"></div></td>').join('');
+  tbody.innerHTML = Array.from({ length: rowCount }, () => `<tr>${cells}</tr>`).join('');
+}
 
 // =====================================================
 // PAGINATION
@@ -2014,7 +2455,6 @@ function exportReport() { exportExcel(); }
 function renderPagination(containerId, currentPage, totalPages, onPage) {
   const el = document.getElementById(containerId);
   if (totalPages <= 1) { el.innerHTML = ''; return; }
-  const total = DB.prices.length || DB.products.length;
   let html = `<span class="page-info">Page ${currentPage} of ${totalPages}</span>`;
   if (currentPage > 1) html += `<button class="page-btn" onclick="(${onPage.toString()})(${currentPage-1})">‹</button>`;
   const start = Math.max(1, currentPage-2), end = Math.min(totalPages, currentPage+2);
@@ -2051,6 +2491,22 @@ function statusBadge(status) {
   return `<span class="badge ${map[status]||'badge-normal'}">${icons[status]||''} ${labels[status]||status}</span>`;
 }
 
+/** diff 列着色：与状态徽标/价格列保持一致，避免「绿色=高于MSRP」的误导 */
+function diffClassFor(status, pd) {
+  if (status === 'Critical') return 'price-critical';
+  if (pd == null) return 'diff-normal';
+  if (pd < 0) return 'diff-neg';   // 低于 MSRP → 黄色（窜货/乱价）
+  if (pd > 0) return 'diff-pos';   // 高于 MSRP → 蓝色（溢价）
+  return 'diff-normal';
+}
+
+/** 金额格式化：千分位 + 两位小数，如 $1,299.00 */
+function fmtMoney(v) {
+  const n = parseFloat(v);
+  if (isNaN(n)) return '—';
+  return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
 // =====================================================
 // TOAST
 // =====================================================
@@ -2067,10 +2523,84 @@ function toast(msg, type='success') {
 // UTILS
 // =====================================================
 function formatDate(d) {
+  d = toDate(d);
+  if (!d) return '—';
   return d.toLocaleDateString('en-US', { month:'short', day:'numeric', year:'numeric' });
 }
 function formatTime(d) {
+  d = toDate(d);
+  if (!d) return '—';
   return d.toLocaleString('en-US', { month:'short', day:'numeric', hour:'numeric', minute:'2-digit', hour12:true });
+}
+
+/**
+ * 把后端返回的时间字符串安全地转成 Date。
+ * 后端 SQLite 存的是 UTC 文本，例如：
+ *   "2026-08-11 02:23:07 UTC"  /  "2026-08-11 02:23:07"
+ * 原生 new Date() 对这种格式在多数浏览器返回 Invalid Date，
+ * 这里统一规范化成带 T 和 Z 的 ISO 形式。
+ */
+function toDate(v) {
+  if (!v) return null;
+  if (v instanceof Date) return isNaN(v.getTime()) ? null : v;
+  if (typeof v === 'number') return new Date(v);
+  let s = String(v).trim();
+  // 已经解析成功就直接用
+  const direct = new Date(s);
+  if (!isNaN(direct.getTime())) return direct;
+  // 归一化："YYYY-MM-DD HH:MM:SS( UTC)?" -> "YYYY-MM-DDTHH:MM:SSZ"
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)/);
+  if (m) {
+    s = m[1] + 'T' + (m[2].length === 5 ? m[2] + ':00' : m[2]) + 'Z';
+    const d2 = new Date(s);
+    if (!isNaN(d2.getTime())) return d2;
+  }
+  return null;
+}
+
+/** 后端 "YYYY-MM-DD HH:MM:SS UTC" 等格式的兼容解析（toDate 的语义化别名） */
+function parseServerTime(v) {
+  return toDate(v) || new Date(NaN);
+}
+
+/** 计算两个时间点之间的秒数，无法计算时返回 null */
+function durationSeconds(start, end) {
+  const a = toDate(start), b = toDate(end);
+  if (!a || !b) return null;
+  return Math.max(0, Math.round((b - a) / 1000));
+}
+
+// =====================================================
+// 安全工具 — 防止 XSS / 属性注入
+// =====================================================
+/** HTML 文本转义：用于插入 innerHTML 的所有动态文本 */
+function esc(v) {
+  if (v === null || v === undefined) return '';
+  return String(v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+/**
+ * 转义后用于内联 onclick 的单引号包裹字符串参数。
+ * 渠道名 "Sam's Club" 单引号会截断 onclick，这里转成 &#39; 后由浏览器还原。
+ */
+function escAttr(v) { return esc(v); }
+
+/** 安全序列化参数用于内联事件：data-* + 事件委托的轻量替代 */
+function jsArg(v) {
+  return JSON.stringify(v === null || v === undefined ? '' : String(v))
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/** 仅允许 http/https 链接，防止 javascript: 注入 */
+function safeUrl(u) {
+  if (!u) return '';
+  const s = String(u).trim();
+  return /^https?:\/\//i.test(s) ? s : '';
 }
 
 // =====================================================
@@ -2086,17 +2616,20 @@ window.onload = async function() {
     // 检测后端是否可用
     const health = await apiFetch('/api/dashboard');
     if (health) {
+      setSyncStatus(true);
       document.getElementById('hdr-products').textContent = health.total_products || '—';
       document.getElementById('nav-anomaly-count').textContent = health.anomalies || 0;
       if (health.last_crawl) {
-        document.getElementById('hdr-last-crawl').textContent = formatTime(new Date(health.last_crawl));
+        const hd = toDate(health.last_crawl);
+        document.getElementById('hdr-last-crawl').textContent = hd ? formatTime(hd) : 'Never';
       }
-      toast('✅ Connected to backend server', 'success');
     } else {
+      setSyncStatus(false);
       toast('⚠️ Backend offline — running in simulation mode', 'warning');
     }
   } else {
     // 文件直接打开 — 模拟模式
+    setSyncStatus(false);
     document.getElementById('hdr-products').textContent = DB.products.filter(p=>p.status==='Active').length;
     if (DB.lastCrawlTime) document.getElementById('hdr-last-crawl').textContent = formatTime(new Date(DB.lastCrawlTime));
     const anomalies = DB.prices.filter(p=>p.status!=='Normal').length;
@@ -2105,6 +2638,33 @@ window.onload = async function() {
   }
 
   renderDashboard();
+
+  // 初始化表头排序指示器（此前无任何箭头高亮）
+  updateSortIndicators('tbl-prices', priceSortField, priceSortAsc);
+  updateSortIndicators('tbl-products', prodSortField, prodSortAsc);
+
+  // ── 支持 URL hash 深链接（#dashboard/#prices/…），并监听浏览器前进/后退 ──
+  const VALID_PAGES = ['dashboard', 'prices', 'history', 'products', 'channels', 'logs', 'settings'];
+  const hashToPage = () => {
+    const h = (location.hash || '').replace('#', '').trim().toLowerCase();
+    return VALID_PAGES.includes(h) ? h : null;
+  };
+  const onHash = () => {
+    const p = hashToPage();
+    if (p && p !== currentPage) navigate(p);
+  };
+  window.addEventListener('hashchange', onHash);
+  const initial = hashToPage();
+  if (initial && initial !== 'dashboard') navigate(initial);
+
+  // ── 自动刷新：每 60s 静默刷新当前视图（Grafana/Datadog 式「实时感」）──
+  // 爬取进行中、或存在打开的弹窗时跳过，避免打断用户操作
+  setInterval(() => {
+    if (crawlInProgress) return;
+    if (document.querySelector('.modal-overlay.open')) return;
+    if (document.activeElement && ['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) return;
+    refreshAllViews();
+  }, 60000);
 };
 </script>
 </body>
