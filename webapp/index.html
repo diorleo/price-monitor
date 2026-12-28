@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MOZA RACING US Price Monitor</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="/vendor/chart.umd.min.js"></script>
 <style>
 /* ===== CSS Variables ===== */
 :root {
@@ -251,6 +251,27 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
 @media (max-width: 1024px) {
   .stats-grid { grid-template-columns: repeat(2, 1fr); }
   .charts-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 640px) {
+  .header { height: auto; padding: 10px 12px; flex-wrap: wrap; gap: 8px; }
+  .header-logo { min-width: 0; flex: 1; }
+  .header-title { font-size: 13px; }
+  .header-spacer, .header-badge { display: none; }
+  .btn-crawl { padding: 8px 10px; }
+  .layout { flex-direction: column; min-width: 0; }
+  .sidebar { width: 100%; flex-direction: row; overflow-x: auto; overflow-y: hidden; padding: 0; border-right: 0; border-bottom: 1px solid var(--border); }
+  .nav-section-label { display: none; }
+  .nav-item { flex-shrink: 0; padding: 10px 12px; white-space: nowrap; border-left: 0; }
+  .main { min-width: 0; padding: 12px; }
+  .page-header, .card-header { flex-wrap: wrap; gap: 8px; }
+  .stats-grid, .charts-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .charts-grid, .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .stat-card { padding: 12px; min-width: 0; }
+  .stat-value { font-size: 25px; }
+  .channel-grid { grid-template-columns: minmax(0, 1fr); }
+  .card, .table-wrap { min-width: 0; max-width: 100%; }
+  .toolbar { padding: 10px; }
 }
 
 /* MSRP import zone */
@@ -1723,6 +1744,7 @@ let prodSortField = 'catalog', prodSortAsc = true, prodPage = 1;
 const PROD_PAGE_SIZE = 20;
 let editingProductId = null;
 let editingProductCode = null;
+let productRequestSeq = 0;
 
 /** 产品表排序（此前表头 onclick 调用了未定义的 sortProducts，点击即报错） */
 function sortProducts(field) {
@@ -1741,18 +1763,12 @@ async function renderProductTable() {
     if (search) params.set('q', search);
     if (catF)   params.set('catalog', catF);
 
+    const seq = ++productRequestSeq;
     showTableSkeleton('tbody-products', 6);
     let data = await apiFetch('/api/products?' + params.toString()) || [];
+    if (seq !== productRequestSeq) return;
 
-    // ── 用 localStorage 补齐 Render 重启后丢失的用户产品 ──
-    const stored = loadStore();
-    if (stored && stored.products) {
-      const apiIds = new Set(data.map(p => p.id));
-      const apiCodes = new Set(data.map(p => p.code));
-      for (const sp of stored.products) {
-        if (!apiIds.has(sp.id) && !apiCodes.has(sp.code)) { data.push(sp); }
-      }
-    }
+    // The server is authoritative; cached records must not defeat filters.
 
     // ── 客户端排序（后端 /api/products 无排序参数）──
     data.sort((a, b) => {
@@ -1765,7 +1781,7 @@ async function renderProductTable() {
       return prodSortAsc ? r : -r;
     });
 
-    DB.products = data; saveStore();
+    if (!search && !catF) { DB.products = data; saveStore(); }
 
     const catSel = document.getElementById('prod-cat-filter');
     if (catSel.options.length <= 1) {

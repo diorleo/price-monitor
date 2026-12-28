@@ -16,6 +16,7 @@ from app import app, _create_task
 from database import get_conn
 from crawl_engine import run_crawl, _normalize_results
 from scrapers.base import extract_price_from_text, match_product
+from scrapers.mozaofficial import MozaOfficialScraper
 
 
 class FakeScraper:
@@ -78,6 +79,23 @@ class TestMonitor(unittest.TestCase):
         product = {"name": "MOZA R5 Wheel Base"}
         self.assertIsNone(match_product(product,[{"title":"MOZA R9 Wheel Base"}]))
         self.assertIsNotNone(match_product(product,[{"title":"MOZA R5 Wheel Base"}]))
+
+    def test_catalog_identity_and_variant_price(self):
+        ks = {"code":"RS1","name":"MOZA KS Steering Wheel"}
+        self.assertIsNone(match_product(ks,[{"title":"MOZA KS Pro Steering Wheel RS001"}]))
+        self.assertIsNone(match_product(ks,[{"title":"MOZA KS Steering Wheel Adapter RS001"}]))
+        self.assertIsNone(match_product(ks,[{"title":"MOZA KS Steering Wheel RS002"}]))
+        self.assertIsNone(match_product(ks,[{"title":"MOZA KS Steering Wheel refurbished"}]))
+        self.assertIsNotNone(match_product(ks,[{"title":"MOZA KS Steering Wheel RS001"}]))
+        scraper = MozaOfficialScraper([])
+        products = scraper._parse_shopify_json_variants({
+            "title":"KS Steering Wheel","handle":"ks", "variants":[
+                {"title":"Default Title","id":1,"price":"189","compare_at_price":"229","available":True},
+                {"title":"Pro","id":2,"price":"300","available":False},
+                {"title":"Lite","id":3,"compare_at_price":"99","available":True}]})
+        self.assertEqual(len(products), 1)
+        self.assertEqual(products[0]["price"],189)
+        self.assertTrue(products[0]["url"].endswith("?variant=1"))
 
     def test_conflicting_observations(self):
         rows = _normalize_results([{"code":"A","name":"A","msrp":100}], {"id":1,"name":"Test"},

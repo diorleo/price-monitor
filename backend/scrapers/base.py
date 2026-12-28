@@ -5,6 +5,9 @@ import re
 import time
 import random
 import logging
+import math
+from collections import defaultdict
+from urllib.parse import urlsplit, parse_qsl, urlencode
 import requests
 from abc import ABC, abstractmethod
 
@@ -109,82 +112,147 @@ def _keyword_in_text(kw: str, text: str) -> bool:
     return kw.lower() in text
 
 
-def match_product(product: dict, search_results: list[dict],
-                  min_score: int = 15) -> dict | None:
-    """
-    将我们的产品与搜索结果进行智能匹配。
-    型号词匹配权重最高，使用词边界避免错误匹配。
+# Product identity is stricter than search relevance. Generic terms such as
+# "wheel", "pedal" or "MOZA" cannot identify a SKU.
+_ID_RE = re.compile(
+    r"\b(?:r\d+s?|[a-z]{2,4}\d+[a-z]?|gs|rs|ks|es|esx|cs|fsr|"
+    r"mhg|mfy|mtp|mtq|mtlp|mrp|tqa|tqb|mbooster|hbp|hgp|sgp|tsw|zaxis|srp)\b"
+)
+_EDITION_RE = re.compile(r"\b(?:pro|ultra|lite|mini|vision|v\d+[a-z]?|gen\d+)\b")
+_CODE_RE = re.compile(r"\b(as|rs)0*(\d+)\b")
+_NOT_NEW = re.compile(r"\b(?:refurbished|renewed|used|pre[- ]owned|open[- ]box|second[- ]hand)\b", re.I)
+_IGNORE = {"moza", "racing", "simracing", "sim", "gaming", "game", "pc", "controller",
+           "for", "with", "and", "the", "a", "of", "by", "simulator", "simulation", "retail",
+           "black", "new", "default", "title", "direct", "drive", "true", "force", "feedback", "ffb"}
+_COMPONENT = {"clutch", "clamp", "adapter", "plate", "extension", "damper", "module",
+              "throttle", "rudder", "wheelbase", "knob", "mount", "mod", "rim", "kit",
+              "set", "bundle", "paddle", "shifter", "handbrake", "stalk"}
+_PLURALS = {"pedals": "pedal", "wheels": "wheel", "knobs": "knob", "stalks": "stalk",
+            "paddles": "paddle", "plates": "plate", "bases": "base", "sticks": "stick"}
 
-    Args:
-        product: {code, name, catalog, msrp, status}
-        search_results: [{title, price, url, ...}, ...]
-        min_score: 最低匹配分数
 
-    Returns: 匹配的搜索结果 dict 或 None
-    """
-    product_name = product['name'].lower()
-    keywords = extract_keywords(product['name'])
+def _identity_text(value):
+    text = str(value or "").casefold()
+    text = re.sub(r"\bsr[- ]?p\s*2\b", "srp2", text)
+    text = re.sub(r"\bsr[- ]?p\b", "srp", text)
+    text = re.sub(r"\bz[- ]axis\b", "zaxis", text)
+    text = re.sub(r"\bflight[ -]?stick\b", "flightstick", text)
+    text = re.sub(r"\bside[ -]?stick\b", "sidestick", text)
+    text = re.sub(r"\bwheel[ -]?base\b", "wheelbase", text)
+    text = re.sub(r"\bsim[ -]?racing\b", "simracing", text)
+    text = re.sub(r"\bmulti[ -]?function\b", "multifunction", text)
+    text = re.sub(r"\b([rv])\s+(\d+[a-z]?)\b", r"\1\2", text)
+    return " ".join(re.findall(r"[a-z0-9]+", text))
 
-    # 型号词（R5, CRP2, KS, ES 等）是强匹配信号
-    model_keywords = [kw for kw in keywords
-                      if MODEL_PATTERN.match(kw)]
 
-    best_match = None
-    best_score = 0
+def _significant(text):
+    return {_PLURALS.get(t, t) for t in _CODE_RE.sub("", text).split() if t not in _IGNORE}
 
+
+def _code(value):
+    match = _CODE_RE.fullmatch(str(value or "").casefold().strip())
+    return (match.group(1), int(match.group(2))) if match else None
+
+
+def canonical_listing_url(url):
+    """Ignore tracking queries while keeping product/variant identifiers."""
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return ""
+        key_names = {"variant", "sku", "skuid", "id", "pid", "asin", "productid", "item", "itemid"}
+        query = urlencode(sorted((k.lower(), v) for k, v in parse_qsl(parsed.query)
+                                 if k.lower() in key_names))
+        return parsed.netloc.lower().removeprefix("www.") + parsed.path.rstrip("/") + ("?" + query if query else "")
+    except (TypeError, ValueError):
+        return ""
+
+
+def _match_score(product, result):
+    name = product.get("name", "")
+    title = str(result.get("title") or "")
+    if not title or _NOT_NEW.search(title):
+        return None
+    if not result.get("source_official") and not re.search(r"\bmoza\b", title, re.I):
+        return None
+    # Explicit retail SKU is stronger than fuzzy text, but a different SKU
+    # is a categorical mismatch even if the commercial model is identical.
+    expected_code = _code(product.get("code"))
+    explicit_codes = {(prefix, int(digits)) for prefix, digits in _CODE_RE.findall(title.casefold())}
+    declared_code = _code(result.get("sku"))
+    if declared_code:
+        explicit_codes.add(declared_code)
+    if expected_code and explicit_codes and explicit_codes != {expected_code}:
+        return None
+    code_bonus = 80 if expected_code and explicit_codes == {expected_code} else 0
+
+    expected, actual = _identity_text(name), _identity_text(title)
+    a, b = _significant(expected), _significant(actual)
+    if not a or not b:
+        return None
+    # Product editions must match exactly: e.g. KS is not KS Pro,
+    # SR-P 2 is not SR-P Lite, and R5 is not the newer R5 Pro.
+    if set(_EDITION_RE.findall(expected)) != set(_EDITION_RE.findall(actual)):
+        return None
+    if "r3" in a and (("pc" in expected.split()) != ("pc" in actual.split())):
+        return None
+    for platform in ("xbox", "playstation"):
+        if (platform in a) != (platform in b):
+            return None
+    # Distinctive terms are required; generic category overlap is not enough.
+    if not a.issubset(b):
+        return None
+    expected_models = set(_ID_RE.findall(_CODE_RE.sub("", expected)))
+    actual_models = set(_ID_RE.findall(_CODE_RE.sub("", actual)))
+    is_bundle = product.get("catalog") == "Bundle" or bool(a & {"set", "bundle", "kit"})
+    if expected_models and not expected_models.issubset(actual_models):
+        return None
+    if not is_bundle and actual_models - expected_models:
+        return None
+    # Reject accessories/upgrades that merely mention the parent model.
+    extras = (b & _COMPONENT) - (a & _COMPONENT)
+    if extras - ({"bundle"} if is_bundle else set()):
+        return None
+    if a == b:
+        return 120 + code_bonus
+    if len(a) < 2 or len(a) / len(b) < 0.5:
+        return None
+    return 70 + round(35 * len(a) / len(b)) + code_bonus
+
+
+def _rank_matches(product, search_results):
+    candidates = []
     for result in search_results:
-        result_title = result.get('title', '').lower()
-        if not result_title:
+        price = result.get("price")
+        # The public match_product helper also accepts title-only examples;
+        # actual scraper results must carry a finite positive price.
+        if "price" in result and (isinstance(price, bool) or not isinstance(price, (int, float))
+                                  or not math.isfinite(price) or price <= 0):
             continue
+        score = _match_score(product, result)
+        if score is not None:
+            candidates.append((score, result))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    if not candidates:
+        return None
+    top = candidates[0]
+    for score, other in candidates[1:]:
+        if top[0] - score >= 12:
+            break
+        # Identical duplicate observations of the same listing are harmless;
+        # otherwise, a close match is ambiguous and must remain missing.
+        if not canonical_listing_url(top[1].get("url", "")) or (
+            canonical_listing_url(top[1].get("url", "")) != canonical_listing_url(other.get("url", ""))
+            or top[1].get("price") != other.get("price")
+        ):
+            return None
+    return top
 
-        # 只考虑包含 "moza" 的结果（排除不相关产品）
-        if 'moza' not in result_title:
-            continue
 
-        score = 0
-        model_matched = False
-        wrong_model = False
-
-        # Require the actual model token, not a generic category overlap.
-        product_models_lower = {mk.lower() for mk in model_keywords}
-        result_models = {mk.lower() for mk in MODEL_PATTERN.findall(result_title)}
-        if product_models_lower and not product_models_lower.issubset(result_models):
-            continue
-        # Bundles/accessory variants must not be priced as a standalone SKU.
-        bundle = r"\b(bundle|kit|pack)\b"
-        if bool(re.search(bundle, product_name)) != bool(re.search(bundle, result_title)):
-            continue
-
-        # 关键词匹配（使用词边界）
-        for kw in keywords:
-            if _keyword_in_text(kw, result_title):
-                score += 10
-                if kw in model_keywords:
-                    model_matched = True
-                    score += 15  # 型号匹配额外加分
-
-        # 如果产品有型号但结果中没有对应型号，大幅减分
-        if model_keywords and not model_matched:
-            score -= 30
-
-        # 产品名子串匹配
-        name_words = product_name.split()
-        for word in name_words:
-            if len(word) > 2 and word.lower() in result_title:
-                score += 2
-
-        # 完全匹配
-        if product_name in result_title or result_title in product_name:
-            score += 20
-
-        if score > best_score:
-            best_score = score
-            best_match = result
-
-    if best_match and best_score >= min_score:
-        return best_match
-
-    return None
+def match_product(product: dict, search_results: list[dict], min_score: int = 15) -> dict | None:
+    """Return an unambiguous identity match, not merely a relevant product."""
+    match = _rank_matches(product, search_results)
+    return match[1] if match and match[0] >= min_score else None
 
 
 def extract_price_from_text(text: str) -> float | None:
@@ -268,22 +336,34 @@ class BaseScraper(ABC):
     def _match_all_products(self, search_results: list[dict],
                             fallback_url: str = "") -> list[dict]:
         """用 match_product 将所有产品匹配到搜索结果，返回结果列表"""
+        active = [p for p in self.products if p.get("status") == "Active"]
+        matches = [_rank_matches(p, search_results) for p in active]
+        listing_groups = defaultdict(list)
+        for i, match in enumerate(matches):
+            if match:
+                listing = canonical_listing_url(match[1].get("url", ""))
+                if not listing:
+                    matches[i] = None
+                else:
+                    listing_groups[listing].append(i)
+        # Never publish one source listing for two different catalog SKUs.
+        # Keep a clearly stronger identity match; otherwise suppress both.
+        for indexes in listing_groups.values():
+            if len(indexes) > 1:
+                ordered = sorted(indexes, key=lambda i: matches[i][0], reverse=True)
+                best, second = matches[ordered[0]][0], matches[ordered[1]][0]
+                keep = ordered[0] if best - second >= 20 else None
+                for i in indexes:
+                    if i != keep:
+                        matches[i] = None
         results = []
-        active = [p for p in self.products if p.get('status') == 'Active']
-
-        for product in active:
-            matched = match_product(product, search_results)
-            if matched:
-                price = matched.get('price')
-                url = matched.get('url', '')
-                logger.info(f"[{self.channel_name}] Matched {product['code']} -> "
-                           f"{matched.get('title', '')[:50]} @ ${price}")
-                results.append(self._make_result(
-                    product['code'], product['name'], product['msrp'], price, url))
-            else:
-                logger.info(f"[{self.channel_name}] No match for "
-                           f"{product['code']} ({product['name'][:40]})")
-                results.append(self._make_result(
-                    product['code'], product['name'], product['msrp'], None, fallback_url))
-
+        for product, match in zip(active, matches):
+            result = match[1] if match else {}
+            observation = self._make_result(
+                product["code"], product["name"], product["msrp"],
+                result.get("price"), result.get("url") or fallback_url)
+            if result:
+                observation["source_title"] = result.get("title", "")
+                observation["match_score"] = match[0]
+            results.append(observation)
         return results
