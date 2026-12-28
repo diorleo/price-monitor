@@ -1,0 +1,91 @@
+"""Offline regression tests for the real-price pipeline and API."""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from contextlib import closing
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "backend"))
+TMP = tempfile.TemporaryDirectory()
+os.environ["PRICE_MONITOR_DB_PATH"] = str(Path(TMP.name) / "test.db")
+os.environ["PRICE_MONITOR_SKIP_SCHEDULER"] = "1"
+from app import app, _create_task
+from database import get_conn
+from crawl_engine import run_crawl, _normalize_results
+from scrapers.base import extract_price_from_text, match_product
+
+
+class FakeScraper:
+    def scrape(self):
+        return [{"product_code": "AS017", "listing_price": 350, "product_url": "https://example.com/listing"}]
+
+
+class TestMonitor(unittest.TestCase):
+    def setUp(self):
+        self.client = app.test_client()
+        with closing(get_conn()) as conn, conn:
+            conn.execute("DELETE FROM price_snapshots")
+            conn.execute("DELETE FROM price_history")
+            conn.execute("DELETE FROM task_logs")
+
+    @patch("crawl_engine.get_scraper", return_value=FakeScraper())
+    def test_real_crawl_and_total_failure_retains_snapshot(self, scraper):
+        result = run_crawl(_create_task("Test", "offline fixture"))
+        self.assertTrue(result["success"])
+        self.assertEqual(result["products"], 7)
+        dashboard = self.client.get("/api/dashboard").json
+        self.assertEqual(dashboard["total_listings"], 72 * 7)
+        self.assertEqual(dashboard["last_task_status"], "partial")
+        self.assertGreater(dashboard["missing"], 0)
+        self.assertEqual(self.client.get("/api/prices?page_size=0").json["page_size"], 1)
+        self.assertEqual(self.client.get("/api/prices?page=no").status_code, 200)
+        self.assertEqual(self.client.get("/api/export?status=Missing").status_code, 200)
+        scraper.return_value = None
+        failed = run_crawl(_create_task("Test", "failed fixture"))
+        self.assertFalse(failed["success"])
+        self.assertEqual(self.client.get("/api/dashboard").json["total_listings"], dashboard["total_listings"])
+        self.assertEqual(self.client.get("/api/dashboard").json["last_task_status"], "failed")
+
+    def test_unverified_rows_excluded(self):
+        with closing(get_conn()) as conn, conn:
+            channel = conn.execute("SELECT id,name FROM channels LIMIT 1").fetchone()
+            row = conn.execute("SELECT code,name,msrp FROM products LIMIT 1").fetchone()
+            conn.execute("""INSERT INTO price_snapshots(channel_id,channel,product_code,product_name,msrp,
+                listing_price,status,crawl_time) VALUES(?,?,?,?,?,?,?,?)""",
+                (*channel, *row, 1, "Critical", "2026-01-01"))
+        d = self.client.get("/api/dashboard").json
+        self.assertEqual(d["unverified_listings"], 1)
+        self.assertEqual(d["anomalies"], 0)
+        self.assertEqual(self.client.get("/api/prices").json["total"], 0)
+
+    def test_invalid_mutations(self):
+        self.assertEqual(self.client.post("/api/settings", json={"crawl_time": "25:00"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/products", json=[]).status_code, 400)
+        self.assertEqual(self.client.post("/api/products", json={"code":"X","name":"X","msrp":-3}).status_code, 400)
+        self.assertEqual(self.client.post("/api/settings", json={}, headers={"Origin":"https://other.invalid"}).status_code, 403)
+        with patch.dict(os.environ, {"PRICE_MONITOR_WRITE_TOKEN":"test-token"}):
+            self.assertEqual(self.client.post("/api/settings", json={}).status_code, 401)
+            self.assertEqual(self.client.post("/api/settings", json={}, headers={"Authorization":"Bearer test-token"}).status_code, 200)
+
+    def test_parser_model_and_currency(self):
+        self.assertEqual(extract_price_from_text("$1,299.00"), 1299)
+        self.assertEqual(extract_price_from_text("$99"), 99)
+        self.assertIsNone(extract_price_from_text("SGD 199.00"))
+        self.assertIsNone(extract_price_from_text("MOZA R12 12000 rpm"))
+        product = {"name": "MOZA R5 Wheel Base"}
+        self.assertIsNone(match_product(product,[{"title":"MOZA R9 Wheel Base"}]))
+        self.assertIsNotNone(match_product(product,[{"title":"MOZA R5 Wheel Base"}]))
+
+    def test_conflicting_observations(self):
+        rows = _normalize_results([{"code":"A","name":"A","msrp":100}], {"id":1,"name":"Test"},
+                                  [{"product_code":"A","listing_price":100},{"product_code":"A","listing_price":80}],
+                                  (5,10,20))
+        self.assertIsNone(rows[0][5])
+        self.assertEqual(rows[0][11], "unavailable")
+
+
+if __name__ == "__main__":
+    unittest.main()

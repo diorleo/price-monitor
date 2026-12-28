@@ -329,7 +329,8 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
         </div>
       </div>
 
-      <div id="alert-banner" class="alert-banner">
+      <div id="data-quality" role="status" class="alert-banner hidden"></div>
+      <div id="alert-banner" class="alert-banner hidden">
         🚨 <strong id="alert-text">Anomalies detected — immediate action required.</strong>
       </div>
 
@@ -774,23 +775,34 @@ th.sort-asc .sort-arrow, th.sort-desc .sort-arrow { opacity: 1; color: var(--blu
 // API BASE — 连接后端，或降级到纯前端模拟模式
 // =====================================================
 const RENDER_BACKEND = 'https://moza-price-monitor.onrender.com';
+let writeToken = "";
 const API_BASE = (() => {
   // 如果是从文件直接打开（file://），使用模拟模式
   if (location.protocol === 'file:') return null;
   // 如果运行在本地开发服务器（127.0.0.1 或 localhost），连本地后端
   if (location.hostname === '127.0.0.1' || location.hostname === 'localhost') return location.origin;
-  // 其他环境（GitHub Pages、CDN 等）统一指向 Render 后端
-  return RENDER_BACKEND;
+  // GitHub Pages is static; deployed Flask instances use their own origin.
+  return location.hostname.endsWith('.github.io') ? RENDER_BACKEND : location.origin;
 })();
 
 async function apiFetch(path, opts = {}) {
   if (!API_BASE) return null; // 模拟模式时跳过
   try {
-    const res = await fetch(API_BASE + path, {
-      headers: { 'Content-Type': 'application/json' },
-      ...opts
+    const method = (opts.method || 'GET').toUpperCase();
+    const send = () => fetch(API_BASE + path, {
+      ...opts,
+      headers: { 'Content-Type': 'application/json', ...opts.headers,
+        ...(method !== 'GET' && writeToken ? { 'Authorization': 'Bearer ' + writeToken } : {}) }
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    let res = await send();
+    if (res.status === 401 && method !== 'GET') {
+      writeToken = prompt('Enter the monitor write token') || '';
+      if (writeToken) res = await send();
+    }
+    if (!res.ok) {
+      const error = await res.json().catch(() => ({}));
+      throw new Error(error.error || `HTTP ${res.status}`);
+    }
     return await res.json();
   } catch (e) {
     console.warn('[API]', path, e.message);
@@ -1018,30 +1030,34 @@ async function triggerCrawl() {
     toast(`🚀 Crawl started (Task #${res.task_id}) — fetching all channels...`, 'success');
     if (currentPage === 'logs') renderLogs();
 
-    // 轮询任务状态，最多 5 分钟
-    let elapsed = 0;
+    // Poll task status for up to 30 minutes
+    const pollStart = Date.now();
+    let polling = false;
     crawlPollInterval = setInterval(async () => {
-      elapsed += 3;
+      if (polling) return;
+      if (Date.now() - pollStart > 30 * 60 * 1000) {
+        clearInterval(crawlPollInterval);
+        _resetCrawlBtn();
+        toast('Crawl is still running or unreachable. Check task logs.', 'warning');
+        return;
+      }
+      polling = true;
       const status = await apiFetch('/api/crawl/status');
+      polling = false;
       if (!status) return;
       if (!status.running) {
         clearInterval(crawlPollInterval);
         const task = status.last_task;
         if (task) {
           const anomalies = task.anomalies || 0;
-          toast(`✅ Crawl complete! ${task.products} listings, ${anomalies} anomalies.`, 'success');
-          DB.lastCrawlTime = task.end_time;
+          toast(task.status === 'failed' ? 'Crawl failed — previous data retained.' : `Crawl ${task.status}: ${task.products} verified listings, ${anomalies} anomalies.`, task.status === 'success' ? 'success' : 'warning');
+          if (task.status !== "failed") DB.lastCrawlTime = task.end_time;
           document.getElementById('hdr-last-crawl').textContent =
             task.end_time ? formatTime(parseServerTime(task.end_time)) : 'Never';
         }
         _resetCrawlBtn();
         // 统一刷新：dashboard 会同步徽标与告警横幅（含 critical 真实值）
         await refreshAllViews();
-      }
-      if (elapsed > 300) {
-        clearInterval(crawlPollInterval);
-        _resetCrawlBtn();
-        toast('⚠️ Crawl is taking too long. Check logs for status.', 'warning');
       }
     }, 3000);
 
@@ -1151,7 +1167,19 @@ async function renderDashboard() {
   if (API_BASE) {
     // ── 真实后端模式 ──────────────────────────────────
     const data = await apiFetch('/api/dashboard');
-    if (!data) { toast('Cannot connect to backend server', 'error'); return; }
+    const quality = document.getElementById('data-quality');
+    if (!data) {
+      quality.textContent = 'Backend unavailable. Prices could not be refreshed.';
+      quality.classList.remove('hidden');
+      toast('Cannot connect to backend server', 'error'); return;
+    }
+    const messages = [];
+    if (data.unverified_listings) messages.push(data.unverified_listings + ' legacy listings excluded (source not verified).');
+    if (data.last_task_status === 'failed') messages.push('Latest crawl failed; previous verified data retained.');
+    if (data.last_task_status === 'partial') messages.push('Partial crawl: unavailable prices are marked Missing.');
+    if (!data.total_listings) messages.push('No verified retail observations yet.');
+    quality.textContent = messages.join(' ');
+    quality.classList.toggle('hidden', !messages.length);
 
     // ── 合并 localStorage 渠道数（Render 重启后 DB 可能不完整）──
     let mergedChCount = data.total_channels;
@@ -1195,6 +1223,9 @@ async function renderDashboard() {
 
   } else {
     // ── 模拟模式 ────────────────────────────────────────
+    const quality = document.getElementById('data-quality');
+    quality.textContent = 'Offline demo: all generated prices are simulated, not retailer observations.';
+    quality.classList.remove('hidden');
     const anomalies = DB.prices.filter(p => p.status !== 'Normal').length;
     const critical = DB.prices.filter(p => p.status === 'Critical').length;
     document.getElementById('stat-channels').textContent = DB.channels.filter(c=>c.status==='Active').length;
@@ -1528,7 +1559,7 @@ function setSyncStatus(online) {
   const txt = document.getElementById('sync-status');
   if (!dot || !txt) return;
   dot.classList.toggle('offline', !online);
-  txt.textContent = online ? 'Live' : 'Offline';
+  txt.textContent = online ? 'Connected' : API_BASE ? 'Offline' : 'Demo';
 }
 function _markSynced() {
   const dot = document.getElementById('sync-dot');
@@ -2514,7 +2545,7 @@ function toast(msg, type='success') {
   const container = document.getElementById('toast-container');
   const el = document.createElement('div');
   el.className = `toast ${type}`;
-  el.innerHTML = msg;
+  el.textContent = msg;
   container.appendChild(el);
   setTimeout(() => { el.style.opacity='0'; el.style.transition='opacity 0.3s'; setTimeout(()=>el.remove(),300); }, 3000);
 }
@@ -2625,7 +2656,7 @@ window.onload = async function() {
       }
     } else {
       setSyncStatus(false);
-      toast('⚠️ Backend offline — running in simulation mode', 'warning');
+      toast('⚠️ Backend unavailable — no live data refreshed', 'warning');
     }
   } else {
     // 文件直接打开 — 模拟模式

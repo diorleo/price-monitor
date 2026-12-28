@@ -103,5 +103,24 @@ PriceMonitor/
 
 1. **反爬**：Amazon 等平台有较强的反爬机制，首次可能返回空数据，属正常现象
 2. **频率**：建议保持每天一次，避免过于频繁触发封禁
-3. **代理**：如遇持续被封，可在 `scrapers/base.py` 中添加代理支持
+3. **抓取失败**：没有成功观测的 SKU 标记为 Missing；如果全部渠道失败，保留上次观测快照。线上不再自动生成模拟价格。
 4. **数据库**：位于 `backend/data/price_monitor.db`，可用 DB Browser for SQLite 直接查看
+
+
+## 运营与数据完整性
+
+- 本次版本只向后端写入实际抓取的报价。旧数据库未标记来源的记录迁移为 `unverified`，保留历史记录以供审计，但不会参与实时告警、趋势或 CSV。首次成功抓取后替换旧快照。
+- 直接用文件方式打开页面仍可体验离线模拟；该模式不会向服务端写入模拟报价。
+- `PRICE_MONITOR_DB_PATH` 可指定持久化 SQLite 路径；Render 临时磁盘不能保证重启时保留数据库。备份数据库后再部署。
+- 建议在生产环境设置 `PRICE_MONITOR_WRITE_TOKEN`（随机高熵密钥）。启用后，写入 / 删除 / 抓取等操作要求 Bearer token；页面会在需要时询问并仅在当前页面内存保留。读接口保持公开。未设置该变量时兼容原有客户端，写 API 仍无身份验证。
+- 如需 GitHub Pages 等跨域前端，配置 `PRICE_MONITOR_ALLOWED_ORIGINS` 为逗号分隔的精确来源（例如 `https://diorleo.github.io`）。默认仅允许同源写入。
+- Render 当前使用单 worker，进程内抓取锁依赖该配置；不要直接增加 workers 而不采用跨进程任务锁。
+
+### 回归测试（无需访问零售商）
+
+```bash
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+```
+
+离线测试验证数据来源、全失败保留快照、分页校验、设置校验、鉴权、价格币种及型号匹配。真实电商端到端测试仍需在合法可访问的运行环境中执行。

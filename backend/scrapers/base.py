@@ -52,9 +52,11 @@ def fetch_page(url: str, retries: int = 3, delay: float = 2.0, timeout: int = 20
             time.sleep(delay * jitter)
             return resp.text
         except requests.exceptions.HTTPError as e:
-            status = e.response.status_code if e.response else 0
+            status = e.response.status_code if e.response is not None else 0
             logger.warning(f"[Fetch] HTTP {status} on {url} (attempt {attempt}/{retries})")
-            if status in (403, 429, 503):
+            if status not in (429, 500, 502, 503, 504):
+                break
+            if attempt < retries:
                 time.sleep(delay * attempt * 3)
         except requests.exceptions.ConnectionError:
             logger.warning(f"[Fetch] ConnectionError on {url} (attempt {attempt}/{retries})")
@@ -143,24 +145,15 @@ def match_product(product: dict, search_results: list[dict],
         model_matched = False
         wrong_model = False
 
-        # 检查结果标题中包含哪些型号词
-        result_models = set()
-        for mk in model_keywords:
-            if _keyword_in_text(mk, result_title):
-                result_models.add(mk.lower())
-
-        # 关键约束：如果产品有型号词，但结果中不含任何该型号词
-        # 且结果中含有其他型号词，则跳过（明显是不同产品）
+        # Require the actual model token, not a generic category overlap.
         product_models_lower = {mk.lower() for mk in model_keywords}
-        if product_models_lower:
-            if not product_models_lower & result_models:
-                # 结果不含我们产品的型号词
-                if result_models:
-                    # 结果含有其他型号词 → 不同产品，跳过
-                    continue
-                else:
-                    # 结果没有型号词 → 大幅减分但不直接跳过
-                    score -= 30
+        result_models = {mk.lower() for mk in MODEL_PATTERN.findall(result_title)}
+        if product_models_lower and not product_models_lower.issubset(result_models):
+            continue
+        # Bundles/accessory variants must not be priced as a standalone SKU.
+        bundle = r"\b(bundle|kit|pack)\b"
+        if bool(re.search(bundle, product_name)) != bool(re.search(bundle, result_title)):
+            continue
 
         # 关键词匹配（使用词边界）
         for kw in keywords:
@@ -195,34 +188,19 @@ def match_product(product: dict, search_results: list[dict],
 
 
 def extract_price_from_text(text: str) -> float | None:
-    """从文本中提取价格，支持 $XXX.XX 和 SGD XXX.XX 等格式"""
-    # 先找 $ 价格
-    m = re.search(r'\$\s*([\d,]+\.?\d{2})', text)
-    if m:
-        try:
-            return float(m.group(1).replace(',', ''))
-        except ValueError:
-            pass
-
-    # 找 SGD 或其他货币
-    m = re.search(r'(?:SGD|USD|EUR)\s*([\d,]+\.?\d{2})', text)
-    if m:
-        try:
-            return float(m.group(1).replace(',', ''))
-        except ValueError:
-            pass
-
-    # 纯数字价格
-    m = re.search(r'([\d,]+\.?\d{2})', text)
-    if m:
-        try:
-            val = float(m.group(1).replace(',', ''))
-            if val > 1:  # 过滤掉 0.00 等
-                return val
-        except ValueError:
-            pass
-
-    return None
+    """Parse an explicit USD price or an isolated numeric price; never guess
+    from SKU numbers, other currencies, or arbitrary product descriptions."""
+    text = str(text).strip()
+    if re.search(r"\b(?:SGD|EUR|CAD|AUD|GBP|CNY|JPY)\b|[€£¥]", text, re.I):
+        return None
+    amount = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"
+    match = re.search(r"(?:US\$|USD\s*\$?|\$)\s*(" + amount + r")(?![\d.,])", text, re.I)
+    if not match:
+        match = re.fullmatch("(" + amount + ")", text)
+    if not match:
+        return None
+    price = float(match.group(1).replace(",", ""))
+    return price if price > 0 else None
 
 
 class BaseScraper(ABC):
