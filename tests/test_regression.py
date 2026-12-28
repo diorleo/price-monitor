@@ -17,6 +17,7 @@ from database import get_conn
 from crawl_engine import run_crawl, _normalize_results
 from scrapers.base import extract_price_from_text, match_product
 from scrapers.mozaofficial import MozaOfficialScraper
+from scrapers.newegg import NeweggScraper
 
 
 class FakeScraper:
@@ -96,6 +97,32 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(len(products), 1)
         self.assertEqual(products[0]["price"],189)
         self.assertTrue(products[0]["url"].endswith("?variant=1"))
+
+    def test_health_and_modern_newegg(self):
+        self.assertEqual(self.client.get("/healthz").status_code,200)
+        html = """<div class="goods-container"><a class="goods-title" href="/p/123">MOZA KS Steering Wheel</a>
+        <div>Save $40.00</div><div class="goods-price-current"><span>$</span><span>189</span><sup>.00</sup></div>
+        <div>$229.00</div></div>
+        <div class="goods-container"><a class="goods-title" href="/p/456">MOZA KS Pro Steering Wheel</a>
+        <div class="goods-price-current">From $99 to $199</div></div>"""
+        prod = {"code":"RS047","name":"MOZA KS Steering Wheel","msrp":229,"status":"Active","catalog":"Steering Wheel"}
+        scraper=NeweggScraper([prod])
+        rows=scraper._parse_search_results(html)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["price"],189)
+        self.assertEqual(scraper._match_all_products(rows)[0]["listing_price"],189)
+
+    def test_reviewed_official_alias_exclusive(self):
+        prod={"code":"RS068","name":"MOZA FSR V2 Formula Wheel","msrp":649,"status":"Active","catalog":"Steering Wheel"}
+        scraper=MozaOfficialScraper([prod])
+        source={"title":"MOZA FSR2 Formula Wheel","price":599,"url":"https://us.mozaracing.com/products/fsr2-formula-wheel",
+                "handle":"fsr2-formula-wheel","source_official":True}
+        with patch.object(scraper,"_fetch_from_json_api",return_value=[source.copy()]):
+            self.assertEqual(scraper.scrape()[0]["listing_price"],599)
+        with patch.object(scraper,"_fetch_from_json_api",return_value=[{**source,"title":"MOZA FSR2 Pro Formula Wheel"}]):
+            self.assertIsNone(scraper.scrape()[0]["listing_price"])
+        with patch.object(scraper,"_fetch_from_json_api",return_value=[{**source,"handle":"other-product"}]):
+            self.assertIsNone(scraper.scrape()[0]["listing_price"])
 
     def test_conflicting_observations(self):
         rows = _normalize_results([{"code":"A","name":"A","msrp":100}], {"id":1,"name":"Test"},

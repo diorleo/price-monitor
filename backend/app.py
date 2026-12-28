@@ -106,6 +106,17 @@ crawl_lock = threading.Lock()
 
 
 # ── 首页 ─────────────────────────────────────────────────────────────────────
+@app.get("/healthz")
+def healthz():
+    """Readiness check: no write or upstream crawl on health probes."""
+    try:
+        with closing(get_conn()) as conn:
+            conn.execute("SELECT 1 FROM products LIMIT 1").fetchone()
+        return jsonify(status="ok", service="price-monitor", commit=os.environ.get("RENDER_GIT_COMMIT", "")[:12])
+    except sqlite3.Error:
+        return jsonify(status="unavailable", service="price-monitor"), 503
+
+
 @app.route('/')
 def index():
     return app.send_static_file('index.html')

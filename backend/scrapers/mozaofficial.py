@@ -16,6 +16,25 @@ from .base import BaseScraper, fetch_page, match_product, extract_price_from_tex
 
 logger = logging.getLogger(__name__)
 
+# Reviewed 2026-12-28 against the public US catalog. A mapped title must
+# still match exactly; a changed handle/title or variant is not accepted.
+# No cross-generation aliases or inferred replacements for unavailable SKUs.
+OFFICIAL_ALIASES = {
+    "AS008": ("MOZA MTP Throttle Panel", "mtp-throttle", "MOZA MTP Throttle"),
+    "AS014": ("MOZA MTQ Throttle Panel", "mtq-throttle", "MOZA MTQ Throttle Quadrant"),
+    "AS009": ("MOZA MTLP Take-off Landing Panel", "mtlp-panel", "MOZA MTLP Panel"),
+    "RS091": ("MOZA R25 Ultra True Torque DD Wheel Base", "r25-ultra", "MOZA R25 Ultra True Torque Direct Drive Wheel Base"),
+    "RS056": ("MOZA GS V2P Formula Wheel", "gs-v2p-gt-wheel", "MOZA GS V2P GT Wheel"),
+    "RS068": ("MOZA FSR V2 Formula Wheel", "fsr2-formula-wheel", "MOZA FSR2 Formula Wheel"),
+    "RS064": ("MOZA Vision GS Steering Wheel", "vision-gs-wheel", "MOZA Vision GS Wheel"),
+    "RS060": ("MOZA TSW Steering Wheel", "tsw-truck-wheel", "MOZA TSW Truck Wheel"),
+    "RS096": ("MOZA Lamborghini REVUELTO Simracing Steering Wheel", "revuelto-sim-wheel", "Revuelto Sim-Racing Steering Wheel"),
+    "RS070": ("MOZA Lamborghini Essenza SCV12 Sim-Racing Steering Wheel", "lamborghini-essenza-scv12-wheel", "Essenza SCV12 Sim-Racing Steering Wheel"),
+    "RS066": ("MOZA CRP2 Pedals", "crp2-pedals", "MOZA CRP2 Load Cell Pedals (Throttle+Brake)"),
+    "RS082": ("MOZA mBooster Pedal Set", "mbooster-pedal-set", "MOZA mBooster Active Pedal Set (with CRP2 Throttle)"),
+}
+
+
 
 class MozaOfficialScraper(BaseScraper):
     channel_name = "MOZA Official"
@@ -55,6 +74,15 @@ class MozaOfficialScraper(BaseScraper):
             return [self._make_result(p['code'], p['name'], p['msrp'], None, fallback_url)
                     for p in self.products if p.get('status') == 'Active']
 
+        # Supply only explicitly reviewed aliases for the exact current
+        # local catalog name, stock-keeping handle and source variant title.
+        local = {p["code"]: p["name"] for p in self.products}
+        reverse = {(handle, title.casefold()): code for code, (name, handle, title) in OFFICIAL_ALIASES.items()
+                   if local.get(code) == name}
+        for item in unique:
+            alias = reverse.get((item.get("handle"), item["title"].casefold()))
+            if alias:
+                item["verified_catalog_code"] = alias
         return self._match_all_products(unique, fallback_url)
 
     def _fetch_from_json_api(self) -> list[dict]:
@@ -66,6 +94,8 @@ class MozaOfficialScraper(BaseScraper):
             try:
                 landing = session.get(self.COLLECTIONS_URL, headers=get_headers(), timeout=20)
                 landing.raise_for_status()
+                if not landing.url.startswith("https://us.mozaracing.com/"):
+                    return []
                 currency = re.search(r"Shopify\.currency\s*=\s*(\{[^}]+\})", landing.text)
                 if not currency or json.loads(currency.group(1)).get("active") != "USD":
                     logger.warning("[MOZA Official] USD currency not verified")
@@ -78,6 +108,8 @@ class MozaOfficialScraper(BaseScraper):
                     resp = session.get(self.PRODUCTS_JSON_PAGED.format(page=page),
                                        headers=get_headers(), timeout=20)
                     resp.raise_for_status()
+                    if not resp.url.startswith("https://us.mozaracing.com/"):
+                        return []
                     batch = resp.json().get("products", [])
                     if not isinstance(batch, list):
                         return []
@@ -117,7 +149,7 @@ class MozaOfficialScraper(BaseScraper):
             if len(variants) > 1:
                 url += f"?variant={variant_id}"
             results.append({"title": full_title, "price": price, "url": url,
-                            "sku": v.get("sku"), "source_official": True})
+                            "sku": v.get("sku"), "handle": handle, "source_official": True})
         return results
 
     def _parse_collections_page(self, html: str) -> list[dict]:

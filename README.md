@@ -130,3 +130,10 @@ python -m unittest discover -s tests -v
 
 - 官方 US 店铺先验证活动币种为 USD，再从公开 Shopify 目录读取当前可售变体价格；拒绝将原价、其他版本、配件或重复商品链接当作同一 SKU 的真实报价。覆盖率不足时保留 Missing。
 - 图表库 Chart.js 4.4.0 及 MIT 许可随 webapp 静态文件提供，无需浏览器访问外部 CDN。
+
+### 部署预检与来源覆盖（P0）
+
+- Render 可使用只读 `/healthz` 检查 SQLite 可读性；返回服务名及部署 commit（若有），不执行采集、不写入数据库。
+- Newegg 使用新版商品卡片中独立的 current-price 字段，不使用促销差价、价格范围或原价作为当前成交报价。MOZA 官方商品名称映射同时校验已审阅的 SKU、原始目录名、handle 和商品标题，变更后仍需重新核对。
+- Amazon、Best Buy、B&H、Adorama 等未取得可靠报价时继续显示 Missing。Best Buy 官方开发者产品 API 可用于有权限的进一步集成（需自备开发者 API key）：https://developer.bestbuy.com/apis 。
+- 生产持久化需要实际 Render 服务的磁盘/数据库配置；默认 SQLite 本地路径不等于持久磁盘。不要在未知磁盘配置下直接部署替换。

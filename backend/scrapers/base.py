@@ -175,6 +175,11 @@ def _match_score(product, result):
         return None
     if not result.get("source_official") and not re.search(r"\bmoza\b", title, re.I):
         return None
+    # The official scraper can attach a curated handle+title mapping after
+    # checking the unchanged local SKU. Such a record is exclusive to that SKU.
+    verified_code = result.get("verified_catalog_code") if result.get("source_official") else None
+    if verified_code:
+        return 280 if verified_code == product.get("code") else None
     # Explicit retail SKU is stronger than fuzzy text, but a different SKU
     # is a categorical mismatch even if the commercial model is identical.
     expected_code = _code(product.get("code"))

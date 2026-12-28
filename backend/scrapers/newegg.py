@@ -72,6 +72,8 @@ class NeweggScraper(BaseScraper):
 
     def _parse_search_results(self, html: str) -> list[dict]:
         """解析 Newegg 搜索结果页"""
+        if BeautifulSoup(html, "html.parser").select_one("div.goods-container"):
+            return self._extract_from_html(html)
         products = []
 
         # 策略 1: 从 __NEXT_DATA__ JSON 提取
@@ -211,6 +213,33 @@ class NeweggScraper(BaseScraper):
         """用 CSS 选择器提取产品"""
         products = []
         soup = BeautifulSoup(html, 'html.parser')
+
+        # Current US search page uses a dedicated product container and a
+        # distinct current-price element. Do not parse discounts, ranges or
+        # comparable prices from surrounding text.
+        cards = soup.select("div.goods-container")
+        if cards:
+            verified = []
+            for card in cards:
+                link = card.select_one("a.goods-title[href]")
+                current = card.select_one(".goods-price-current")
+                if not link or not current:
+                    continue
+                href = link.get("href", "")
+                from urllib.parse import urljoin, urlsplit
+                url = urljoin("https://www.newegg.com", href)
+                parsed = urlsplit(url)
+                if parsed.scheme != "https" or parsed.netloc != "www.newegg.com" or not parsed.path.startswith("/p/"):
+                    continue
+                amount = re.sub(r"\s+", "", current.get_text("", strip=True))
+                if not re.fullmatch(r"\$[\d,]+(?:\.\d{2})?", amount):
+                    continue
+                price = extract_price_from_text(amount)
+                if not price:
+                    continue
+                verified.append({"title": link.get_text(" ", strip=True), "price": price,
+                                 "url": url, "source_current_price": True})
+            return verified
 
         # 多版本选择器
         item_selectors = [
