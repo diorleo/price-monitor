@@ -112,7 +112,7 @@ def run_crawl(task_id: int) -> dict:
         products, channels = _get_products(), _get_active_channels()
         if not products or not channels:
             raise ValueError("No active products or channels")
-        for channel in channels:
+        for channel_index, channel in enumerate(channels, 1):
             name = channel["name"]
             results = []
             try:
@@ -129,6 +129,14 @@ def run_crawl(task_id: int) -> dict:
             missing = sum(row[11] == "unavailable" for row in normalized)
             if missing:
                 errors.append(f"{name}: {missing}/{len(normalized)} prices unavailable")
+            # Report progress without replacing the current price snapshot.
+            real_so_far = sum(row[11] == "real" for row in observations)
+            with closing(get_conn()) as conn, conn:
+                conn.execute(
+                    "UPDATE task_logs SET products=?, channels=?, errors=?, details=? WHERE id=?",
+                    (real_so_far, channel_index, json.dumps(errors),
+                     f"Processed {channel_index}/{len(channels)} channels; {real_so_far} verified observations. Snapshot pending.", task_id),
+                )
         real_count = sum(row[11] == "real" for row in observations)
         status = "failed" if not real_count else "partial" if errors else "success"
         with closing(get_conn()) as conn, conn:
