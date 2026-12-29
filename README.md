@@ -161,4 +161,4 @@ python backend/backup.py restore-api --archive /private/price-production-crawl.z
 
 恢复校验压缩包的每个文件、报价来源、SKU/渠道关系、任务总数和状态分布，拒绝无效或重复记录。保留真实报价与 Missing 状态，并为此次快照恢复历史记录；此前的历史趋势及未备份的设置无法重建，设置将填入默认值。不要把恢复的历史误称为完整数据库备份。
 
-若平台提供私有挂载的 API 归档，可设置 `PRICE_MONITOR_BOOTSTRAP_ARCHIVE` 为该文件路径。在目标 DB 不存在时导入，已存在时不会覆盖；无效归档会阻止启动并由健康检查反映。切勿把实际档案或凭证提交到公开 GitHub。恢复机制不等于免费实例的自动持久化，仍需独立持久存储、定期备份及恢复演练。
+若平台提供私有挂载的 API 归档（ZIP 或后缀为 `.b64` 的 base64 文本 ZIP，后者兼容 Render plaintext Secret File），可设置 `PRICE_MONITOR_BOOTSTRAP_ARCHIVE` 为该文件路径。在目标 DB 不存在时导入，已存在时不会覆盖；无效归档会阻止启动并由健康检查反映。切勿把实际档案或凭证提交到公开 GitHub。恢复机制不等于免费实例的自动持久化，仍需独立持久存储、定期备份及恢复演练。
