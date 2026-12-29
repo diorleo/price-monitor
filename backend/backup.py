@@ -4,6 +4,9 @@ The API archive restores the *latest* price snapshot, its task logs and catalog.
 It cannot reconstruct previous historical snapshots or omitted settings.
 """
 import argparse
+import base64
+import binascii
+import io
 from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime
@@ -73,7 +76,20 @@ def backup_database(source, destination):
 
 def _read_api_archive(path):
     required = {"products.json", "channels.json", "tasks.json", "prices-all.json"}
-    with zipfile.ZipFile(path) as z:
+    archive_path = Path(path)
+    if archive_path.suffix.lower() == ".b64":
+        # Render secret files are plaintext. A base64 ZIP checkpoint fits the
+        # same validation path without extracting files or logging contents.
+        if archive_path.stat().st_size > MAX_ARCHIVE_BYTES * 2:
+            raise ValueError("Encoded archive is oversized")
+        try:
+            decoded = base64.b64decode(b"".join(archive_path.read_bytes().split()), validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Invalid base64 archive") from exc
+        archive = io.BytesIO(decoded)
+    else:
+        archive = archive_path
+    with zipfile.ZipFile(archive) as z:
         infos = z.infolist()
         names = [i.filename for i in infos]
         if len(names) != len(set(names)) or sum(i.file_size for i in infos) > MAX_ARCHIVE_BYTES:
