@@ -104,6 +104,24 @@ class TestBackup(unittest.TestCase):
             self.backup.restore_api_archive(encoded, self.copy)
         self.assertFalse(self.copy.exists())
 
+    def test_chunked_private_checkpoint_and_checksum(self):
+        payload = self.archive.read_bytes()
+        encoded = base64.b64encode(payload).decode()
+        parts = [encoded[i:i+200] for i in range(0, len(encoded), 200)]
+        prefix = "PRICE_MONITOR_CHECKPOINT"
+        env = {prefix+"_PARTS":str(len(parts)), prefix+"_SHA256":hashlib.sha256(payload).hexdigest(),
+               **{f"{prefix}_{i:03d}":p for i,p in enumerate(parts,1)}}
+        self.assertTrue(self.backup.bootstrap_from_configuration(self.db, env=env))
+        self.assertFalse(self.backup.bootstrap_from_configuration(self.db, env=env))
+        env[prefix+"_SHA256"] = "0"*64
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.backup.bootstrap_from_configuration(self.copy, env=env)
+        self.assertFalse(self.copy.exists())
+        del env[prefix+"_001"]
+        with self.assertRaisesRegex(ValueError, "part"):
+            self.backup.bootstrap_from_configuration(self.copy, env=env)
+        self.assertFalse(self.copy.exists())
+
     def test_existing_sidecars_are_not_overwritten(self):
         sidecar = Path(str(self.db) + "-wal")
         sidecar.write_bytes(b"do not delete")
