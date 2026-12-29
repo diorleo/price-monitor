@@ -11,8 +11,13 @@ DB_PATH = os.environ.get('PRICE_MONITOR_DB_PATH') or os.path.join(os.path.dirnam
 def get_conn():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
@@ -21,6 +26,15 @@ def init_db():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     conn = get_conn()
     c = conn.cursor()
+    # Configure rollback journaling once at startup instead of changing WAL
+    # mode on every concurrent connection.
+    try:
+        mode = c.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+        if mode.lower() != "delete":
+            raise RuntimeError("Could not initialize SQLite rollback journal")
+    except Exception:
+        conn.close()
+        raise
 
     # 产品表
     c.execute("""
