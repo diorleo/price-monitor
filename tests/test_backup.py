@@ -1,5 +1,6 @@
 """Offline verification for non-destructive SQLite and API archive recovery."""
 import hashlib
+import base64
 import json
 from pathlib import Path
 import sqlite3
@@ -93,6 +94,15 @@ class TestBackup(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unavailable"):
             self.backup.restore_api_archive(self.archive, self.db)
         self.assertFalse(self.db.exists())
+
+    def test_text_only_secret_file_archive(self):
+        encoded = self.archive.with_suffix(".b64")
+        encoded.write_bytes(base64.b64encode(self.archive.read_bytes()) + b"\n")
+        self.assertEqual(self.backup.restore_api_archive(encoded, self.db)["observed"], 1)
+        encoded.write_bytes(b"not a valid encoded archive!")
+        with self.assertRaisesRegex(ValueError, "Invalid base64"):
+            self.backup.restore_api_archive(encoded, self.copy)
+        self.assertFalse(self.copy.exists())
 
     def test_existing_sidecars_are_not_overwritten(self):
         sidecar = Path(str(self.db) + "-wal")
