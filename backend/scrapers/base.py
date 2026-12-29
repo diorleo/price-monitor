@@ -6,7 +6,10 @@ import time
 import random
 import logging
 import math
-from collections import defaultdict
+from collections import defaultdict, Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
+from html.parser import HTMLParser
 from urllib.parse import urlsplit, parse_qsl, urlencode
 import requests
 from abc import ABC, abstractmethod
@@ -17,6 +20,69 @@ logger = logging.getLogger(__name__)
 # is keyed by hostname; a healthy source remains available.
 _HOST_COOLDOWN = {}
 _COOLDOWN_SECONDS = 300
+
+# Per-channel collection evidence: no database schema change or global task
+# statistics. Concurrent tasks cannot mix one another's request outcomes.
+_FETCH_EVIDENCE = ContextVar("fetch_evidence", default=None)
+
+@contextmanager
+def capture_fetch_evidence():
+    evidence = Counter()
+    token = _FETCH_EVIDENCE.set(evidence)
+    try:
+        yield evidence
+    finally:
+        _FETCH_EVIDENCE.reset(token)
+
+def _record_fetch(outcome):
+    evidence = _FETCH_EVIDENCE.get()
+    if evidence is not None:
+        evidence[outcome] += 1
+
+def describe_fetch_evidence(evidence):
+    labels = {
+        "page_ok": "HTML pages received",
+        "timeout": "request timeouts",
+        "connection_error": "connection failures",
+        "challenge": "verification challenge",
+        "cooldown": "cooldown skips",
+        "unexpected_error": "unexpected request errors",
+    }
+    return "; ".join(f"{labels.get(k, k.replace('_', ' '))}: {v}"
+                     for k, v in sorted(evidence.items()) if v)
+
+class _PageTitle(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.inside = False
+        self.title = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "title":
+            self.inside = True
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.inside = False
+
+    def handle_data(self, data):
+        if self.inside:
+            self.title.append(data)
+
+def is_verification_page(html):
+    """Identify explicit interstitial titles, not incidental CAPTCHA scripts."""
+    parser = _PageTitle()
+    try:
+        parser.feed(html[:65536])
+    except (ValueError, AssertionError):
+        return False
+    title = " ".join(parser.title).casefold()
+    return any(marker in title for marker in (
+        "robot or human", "access denied", "just a moment",
+        "verify you are human", "captcha", "security check",
+        "request blocked", "bot detection",
+    ))
+
 
 def _cooldown(host, reason):
     _HOST_COOLDOWN[host] = time.monotonic() + _COOLDOWN_SECONDS
@@ -54,6 +120,7 @@ def fetch_page(url: str, retries: int = 3, delay: float = 2.0, timeout: int = 20
     host = urlsplit(url).hostname or ""
     if _HOST_COOLDOWN.get(host, 0) > time.monotonic():
         logger.info("[Fetch] Skipping %s during cooldown", host)
+        _record_fetch("cooldown")
         return None
     _HOST_COOLDOWN.pop(host, None)
     transient_failure = False
@@ -66,12 +133,18 @@ def fetch_page(url: str, retries: int = 3, delay: float = 2.0, timeout: int = 20
                 allow_redirects=True,
             )
             resp.raise_for_status()
+            if is_verification_page(resp.text):
+                _record_fetch("challenge")
+                _cooldown(host, "verification challenge")
+                return None
+            _record_fetch("page_ok")
             jitter = random.uniform(0.5, 1.5)
             time.sleep(delay * jitter)
             return resp.text
         except requests.exceptions.HTTPError as e:
             status = e.response.status_code if e.response is not None else 0
             logger.warning(f"[Fetch] HTTP {status} on {url} (attempt {attempt}/{retries})")
+            _record_fetch(f"HTTP_{status}")
             if status in (401, 403, 429):
                 _cooldown(host, f"HTTP {status}")
                 return None
@@ -80,17 +153,20 @@ def fetch_page(url: str, retries: int = 3, delay: float = 2.0, timeout: int = 20
             transient_failure = True
             if attempt < retries:
                 time.sleep(delay * attempt * 3)
-        except requests.exceptions.ConnectionError:
-            logger.warning(f"[Fetch] ConnectionError on {url} (attempt {attempt}/{retries})")
-            transient_failure = True
-            if attempt < retries:
-                time.sleep(delay * attempt)
         except requests.exceptions.Timeout:
+            _record_fetch("timeout")
             logger.warning(f"[Fetch] Timeout on {url} (attempt {attempt}/{retries})")
             transient_failure = True
             if attempt < retries:
                 time.sleep(delay)
+        except requests.exceptions.ConnectionError:
+            _record_fetch("connection_error")
+            logger.warning(f"[Fetch] ConnectionError on {url} (attempt {attempt}/{retries})")
+            transient_failure = True
+            if attempt < retries:
+                time.sleep(delay * attempt)
         except Exception as e:
+            _record_fetch("unexpected_error")
             logger.error(f"[Fetch] Unexpected error on {url}: {e}")
             break
     if transient_failure:

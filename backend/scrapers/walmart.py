@@ -12,7 +12,9 @@ import re
 import json
 import logging
 from bs4 import BeautifulSoup
-from .base import distinct_offers, BaseScraper, fetch_page, extract_price_from_text
+from .base import distinct_offers, BaseScraper, fetch_page, extract_price_from_text, is_verification_page, _record_fetch, _cooldown
+
+from .structured_offers import extract_structured_offers
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +46,12 @@ class WalmartScraper(BaseScraper):
                     continue
 
                 # 检测 CAPTCHA/反爬页面
-                if 'robot or human' in html.lower() or 'captcha' in html.lower()[:500]:
+                if is_verification_page(html) or "robot or human" in html[:4096].casefold():
                     logger.warning(f"[Walmart] CAPTCHA/bot detection page detected for {query} page {page}")
-                    continue
+                    _record_fetch("challenge")
+                    _cooldown("www.walmart.com", "verification challenge")
+                    fallback = self.SEARCH_URL.format(query="moza+racing")
+                    return self._match_all_products(distinct_offers(all_products), fallback)
 
                 page_products = self._parse_search_results(html)
                 if not page_products:
@@ -83,9 +88,7 @@ class WalmartScraper(BaseScraper):
         if not products:
             products.extend(self._extract_from_html(html))
 
-        # 策略 4: 正则回退
-        if not products:
-            products.extend(self._extract_with_regex(html))
+        # No cross-card text/proximity price guesses.
 
         # 去重
         unique = distinct_offers(products)
@@ -206,50 +209,8 @@ class WalmartScraper(BaseScraper):
                         self._deep_search_items(item, products, depth + 1)
 
     def _extract_from_json_ld(self, html: str) -> list[dict]:
-        """从 JSON-LD 结构化数据中提取"""
-        products = []
-        try:
-            soup = BeautifulSoup(html, 'html.parser')
-            scripts = soup.find_all('script', type='application/ld+json')
-            for script in scripts:
-                if not script.string:
-                    continue
-                try:
-                    data = json.loads(script.string)
-                except json.JSONDecodeError:
-                    continue
-
-                items = data if isinstance(data, list) else [data]
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    if item.get('@type') == 'ItemList' and 'itemListElement' in item:
-                        for el in item['itemListElement']:
-                            prod = el.get('item', el)
-                            if isinstance(prod, dict) and prod.get('name'):
-                                offers = prod.get('offers', {})
-                                price = offers.get('price') if isinstance(offers, dict) else None
-                                url = prod.get('url', '')
-                                if prod.get('name'):
-                                    products.append({
-                                        'title': prod.get('name', ''),
-                                        'price': float(price) if price else None,
-                                        'url': url,
-                                    })
-                    elif item.get('@type') == 'Product':
-                        offers = item.get('offers', {})
-                        price = offers.get('price') if isinstance(offers, dict) else None
-                        url = item.get('url', '')
-                        if item.get('name'):
-                            products.append({
-                                'title': item.get('name', ''),
-                                'price': float(price) if price else None,
-                                'url': url,
-                            })
-        except Exception as e:
-            logger.debug(f"[Walmart] JSON-LD extraction failed: {e}")
-
-        return products
+        """Only explicit, product-linked USD offers from retailer structured data."""
+        return extract_structured_offers(html, self.channel_url, '/ip/.+')
 
     def _extract_from_html(self, html: str) -> list[dict]:
         """用 CSS 选择器提取产品"""
