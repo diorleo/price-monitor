@@ -193,6 +193,22 @@ def canonical_listing_url(url):
         return ""
 
 
+def distinct_offers(rows):
+    """Remove only identical observations; a later valid price or conflicting
+    price for the same listing must reach the identity resolver."""
+    unique, seen = [], set()
+    for row in rows:
+        url = canonical_listing_url(row.get("url", ""))
+        if not url:
+            continue
+        key = (url, str(row.get("title", "")), str(row.get("sku", "")),
+               str(row.get("price")), str(row.get("verified_catalog_code", "")))
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    return unique
+
+
 def _match_score(product, result):
     name = product.get("name", "")
     title = str(result.get("title") or "")
@@ -266,6 +282,13 @@ def _rank_matches(product, search_results):
     if not candidates:
         return None
     top = candidates[0]
+    # A contradictory quote for the same listing cannot be resolved by a
+    # slightly better title match. Keep the SKU unavailable until agreement.
+    url = canonical_listing_url(top[1].get("url", ""))
+    if url and any(canonical_listing_url(other.get("url", "")) == url
+                   and other.get("price") != top[1].get("price")
+                   for _, other in candidates[1:]):
+        return None
     for score, other in candidates[1:]:
         if top[0] - score >= 12:
             break
@@ -289,16 +312,19 @@ def extract_price_from_text(text: str) -> float | None:
     """Parse an explicit USD price or an isolated numeric price; never guess
     from SKU numbers, other currencies, or arbitrary product descriptions."""
     text = str(text).strip()
-    if re.search(r"\b(?:SGD|EUR|CAD|AUD|GBP|CNY|JPY)\b|[€£¥]", text, re.I):
+    if re.search(r"\b(?:SGD|EUR|CAD|AUD|GBP|CNY|JPY|HKD|NZD)\b|[€£¥]|(?<![A-Za-z])(?:CA|AU|NZ|HK|SG|A|C)\$", text, re.I):
         return None
     amount = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"
-    match = re.search(r"(?:US\$|USD\s*\$?|\$)\s*(" + amount + r")(?![\d.,])", text, re.I)
+    matches = list(re.finditer(r"(?:US\$|USD\s*\$?|\$)\s*(" + amount + r")(?![\d.,])", text, re.I))
+    if len(matches) > 1 or re.search(r"\b(?:from|save|off|installment|monthly|shipping)\b|/\s*(?:mo|month|yr|year)\b|[-–—]\s*\$|\$\s*-", text, re.I):
+        return None
+    match = matches[0] if matches else None
     if not match:
         match = re.fullmatch("(" + amount + ")", text)
     if not match:
         return None
     price = float(match.group(1).replace(",", ""))
-    return price if price > 0 else None
+    return price if math.isfinite(price) and price > 0 else None
 
 
 class BaseScraper(ABC):

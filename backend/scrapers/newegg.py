@@ -13,7 +13,7 @@ import re
 import json
 import logging
 from bs4 import BeautifulSoup
-from .base import BaseScraper, fetch_page, extract_price_from_text
+from .base import distinct_offers, BaseScraper, fetch_page, extract_price_from_text
 
 logger = logging.getLogger(__name__)
 
@@ -52,13 +52,7 @@ class NeweggScraper(BaseScraper):
                 logger.info(f"[Newegg] {query} page {page}: found {len(page_products)} products")
 
         # 去重（按产品URL）
-        seen = set()
-        unique = []
-        for p in all_products:
-            key = p.get('url', '') or p.get('title', '')
-            if key and key not in seen:
-                seen.add(key)
-                unique.append(p)
+        unique = distinct_offers(all_products)
 
         logger.info(f"[Newegg] Total unique products after dedup: {len(unique)}")
 
@@ -91,13 +85,7 @@ class NeweggScraper(BaseScraper):
             products.extend(self._extract_with_regex(html))
 
         # 去重
-        seen = set()
-        unique = []
-        for p in products:
-            key = p.get('url', '') or p.get('title', '')
-            if key and key not in seen:
-                seen.add(key)
-                unique.append(p)
+        unique = distinct_offers(products)
 
         return unique
 
@@ -152,7 +140,7 @@ class NeweggScraper(BaseScraper):
                     products.append({
                         'title': title,
                         'price': parsed_price,
-                        'url': url or f"https://www.newegg.com/p/{item_id}" if item_id else '',
+                        'url': url or (f"https://www.newegg.com/p/{item_id}" if item_id else ''),
                     })
         except (json.JSONDecodeError, KeyError, TypeError) as e:
             logger.debug(f"[Newegg] __NEXT_DATA__ extraction failed: {e}")
@@ -299,29 +287,18 @@ class NeweggScraper(BaseScraper):
         if not title:
             return None
 
-        # 提取价格
+        # The legacy card separates dollars and cents. Prefer the full
+        # current-price element, never the whole-dollar <strong> alone.
         price = None
-        price_selectors = [
-            'li.price-current strong',
-            'li.price-current',
-            'span.price-current-label',
-            'div.price-current strong',
-            'div.product-price',
-            'span.product-price',
-            'div[class*="price"]',
-        ]
-        for sel in price_selectors:
-            el = item.select_one(sel)
-            if el:
-                text = el.get_text(strip=True)
-                price = extract_price_from_text(text)
-                if price:
-                    break
-
-        # 正则回退
-        if price is None:
-            text = item.get_text()
-            price = extract_price_from_text(text)
+        for current in item.select("li.price-current, div.price-current"):
+            whole, cents = current.select_one("strong"), current.select_one("sup")
+            if whole and cents:
+                amount = whole.get_text(strip=True).rstrip(".") + "." + cents.get_text(strip=True).lstrip(".")
+                price = extract_price_from_text(amount)
+            else:
+                price = extract_price_from_text(current.get_text("", strip=True))
+            if price is not None:
+                break
 
         return {
             'title': title,
