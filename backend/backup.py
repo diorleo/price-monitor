@@ -20,6 +20,7 @@ import tempfile
 import zipfile
 
 from database import DB_PATH, get_conn, init_db, seed_defaults
+from private_checkpoint import read_checkpoint
 
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 TABLES = {"products", "channels", "price_snapshots", "price_history", "task_logs", "settings"}
@@ -76,8 +77,12 @@ def backup_database(source, destination):
 
 def _read_api_archive(path):
     required = {"products.json", "channels.json", "tasks.json", "prices-all.json"}
-    archive_path = Path(path)
-    if archive_path.suffix.lower() == ".b64":
+    if isinstance(path, io.BytesIO):
+        archive = path
+    else:
+        archive = Path(path)
+    if isinstance(archive, Path) and archive.suffix.lower() == ".b64":
+        archive_path = archive
         # Render secret files are plaintext. A base64 ZIP checkpoint fits the
         # same validation path without extracting files or logging contents.
         if archive_path.stat().st_size > MAX_ARCHIVE_BYTES * 2:
@@ -87,8 +92,6 @@ def _read_api_archive(path):
         except binascii.Error as exc:
             raise ValueError("Invalid base64 archive") from exc
         archive = io.BytesIO(decoded)
-    else:
-        archive = archive_path
     with zipfile.ZipFile(archive) as z:
         infos = z.infolist()
         names = [i.filename for i in infos]
@@ -202,6 +205,19 @@ def bootstrap_from_archive(destination, archive):
         return False
     restore_api_archive(archive, destination)
     return True
+
+
+def bootstrap_from_configuration(destination, archive=None, env=None):
+    """Use either a private file or a checksummed encoded ZIP checkpoint."""
+    if Path(destination).exists():
+        return False
+    payload = read_checkpoint("PRICE_MONITOR_CHECKPOINT", env)
+    if payload is not None:
+        if archive:
+            raise ValueError("Multiple price checkpoint sources configured")
+        restore_api_archive(io.BytesIO(payload), destination)
+        return True
+    return bootstrap_from_archive(destination, archive)
 
 
 def main():
