@@ -137,3 +137,30 @@ python -m unittest discover -s tests -v
 - Newegg 使用新版商品卡片中独立的 current-price 字段，不使用促销差价、价格范围或原价作为当前成交报价。MOZA 官方商品名称映射同时校验已审阅的 SKU、原始目录名、handle 和商品标题，变更后仍需重新核对。
 - Amazon、Best Buy、B&H、Adorama 等未取得可靠报价时继续显示 Missing。Best Buy 官方开发者产品 API 可用于有权限的进一步集成（需自备开发者 API key）：https://developer.bestbuy.com/apis 。
 - 生产持久化需要实际 Render 服务的磁盘/数据库配置；默认 SQLite 本地路径不等于持久磁盘。不要在未知磁盘配置下直接部署替换。
+
+### P1：数据库备份、恢复及采集可靠性
+
+- 按渠道记录进行中的抓取进度；抓取期间旧快照保持完整，完成后事务式提交。
+- 遇到持续超时或 401/403/429 时暂缓该主机的后续请求（冷却 300 秒），不绕过站点访问限制。
+- SQLite 在初始化时一次性配置 rollback journal，连接仅设置 busy timeout、同步和外键检查。
+- 备份与恢复文件均应保存到受控位置；不要提交到公开仓库。
+
+**首选：完整 SQLite 原生备份**（包括历史、配置、任务、快照；允许并发读取与写入）：
+
+```bash
+python backend/backup.py backup --source backend/data/price_monitor.db --destination /private/price-backup.db
+```
+
+验证过的 SQLite 备份可以用同一命令复制恢复到一个新的数据库路径。恢复前应停止应用并保留原库，不覆盖现有数据库或 WAL/SHM 日志。通过 `PRICE_MONITOR_DB_PATH` 选择恢复后的路径，再启动应用。
+
+**仅在没有完整 DB 时：从有 manifest 和 SHA-256 的 API 备份压缩包恢复最新快照**：
+
+```bash
+python backend/backup.py restore-api --archive /private/price-production-crawl.zip --destination /private/price-restored.db
+```
+
+恢复校验压缩包的每个文件、报价来源、SKU/渠道关系、任务总数和状态分布，拒绝无效或重复记录。保留真实报价与 Missing 状态，并为此次快照恢复历史记录；此前的历史趋势及未备份的设置无法重建，设置将填入默认值。不要把恢复的历史误称为完整数据库备份。
+
+若平台提供私有挂载的 API 归档（ZIP 或后缀为 `.b64` 的 base64 文本 ZIP，后者兼容 Render plaintext Secret File），可设置 `PRICE_MONITOR_BOOTSTRAP_ARCHIVE` 为该文件路径。在目标 DB 不存在时导入，已存在时不会覆盖；无效归档会阻止启动并由健康检查反映。切勿把实际档案或凭证提交到公开 GitHub。恢复机制不等于免费实例的自动持久化，仍需独立持久存储、定期备份及恢复演练。
+
+免费实例也可通过私有环境配置恢复，适用于没有 Secret File 上传能力的运维系统。设置 `PRICE_MONITOR_CHECKPOINT_PARTS` 为 base64 ZIP 分片总数、`PRICE_MONITOR_CHECKPOINT_SHA256` 为原始 ZIP 的 SHA-256、`PRICE_MONITOR_CHECKPOINT_001` 等为顺序分片（单片最多 8192 字符）。仅在目标 DB 不存在时恢复；与文件方式二选一。实际值不得记录到日志或公开仓库。这是最近一次私有检查点，不是自动持久化。

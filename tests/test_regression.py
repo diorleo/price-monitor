@@ -15,7 +15,9 @@ os.environ["PRICE_MONITOR_SKIP_SCHEDULER"] = "1"
 from app import app, _create_task
 from database import get_conn
 from crawl_engine import run_crawl, _normalize_results
-from scrapers.base import extract_price_from_text, match_product
+from scrapers.base import extract_price_from_text, match_product, fetch_page, _HOST_COOLDOWN
+import requests
+from concurrent.futures import ThreadPoolExecutor
 from scrapers.mozaofficial import MozaOfficialScraper
 from scrapers.newegg import NeweggScraper
 
@@ -50,6 +52,49 @@ class TestMonitor(unittest.TestCase):
         self.assertFalse(failed["success"])
         self.assertEqual(self.client.get("/api/dashboard").json["total_listings"], dashboard["total_listings"])
         self.assertEqual(self.client.get("/api/dashboard").json["last_task_status"], "failed")
+
+    def test_host_cooldown_isolated(self):
+        _HOST_COOLDOWN.clear()
+        try:
+            with patch("scrapers.base.requests.get", side_effect=requests.exceptions.Timeout) as get, patch("scrapers.base.time.sleep"):
+                self.assertIsNone(fetch_page("https://slow.invalid/one", retries=2))
+                self.assertEqual(get.call_count, 2)
+                self.assertIsNone(fetch_page("https://slow.invalid/two", retries=2))
+                self.assertEqual(get.call_count, 2)
+                self.assertIsNone(fetch_page("https://other.invalid/one", retries=1))
+                self.assertEqual(get.call_count, 3)
+        finally:
+            _HOST_COOLDOWN.clear()
+
+    def test_rollback_journal_and_concurrent_reads_writes(self):
+        with closing(get_conn()) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        def task(i):
+            if i % 3 == 0:
+                _create_task("Test", "concurrent")
+                return 200
+            return app.test_client().get("/api/dashboard").status_code
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            self.assertEqual(list(executor.map(task, range(60))), [200] * 60)
+        with closing(get_conn()) as conn:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    @patch("crawl_engine.get_scraper")
+    def test_crawl_progress_keeps_snapshot_atomic(self, get_scraper):
+        task_id = _create_task("Test", "progress")
+        class CheckingScraper(FakeScraper):
+            def scrape(self):
+                with closing(get_conn()) as conn:
+                    self_outer.assertEqual(conn.execute("SELECT COUNT(*) FROM price_snapshots").fetchone()[0], 0)
+                    seen.append(conn.execute("SELECT channels FROM task_logs WHERE id=?", (task_id,)).fetchone()[0])
+                return super().scrape()
+        self_outer = self
+        seen = []
+        get_scraper.return_value = CheckingScraper()
+        result = run_crawl(task_id)
+        self.assertTrue(result["success"])
+        self.assertEqual(seen, list(range(7)))
+        self.assertEqual(self.client.get("/api/dashboard").json["total_listings"], 72 * 7)
 
     def test_unverified_rows_excluded(self):
         with closing(get_conn()) as conn, conn:

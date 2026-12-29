@@ -13,6 +13,15 @@ from abc import ABC, abstractmethod
 
 logger = logging.getLogger(__name__)
 
+# A failed retailer should not delay every remaining search page. The cooldown
+# is keyed by hostname; a healthy source remains available.
+_HOST_COOLDOWN = {}
+_COOLDOWN_SECONDS = 300
+
+def _cooldown(host, reason):
+    _HOST_COOLDOWN[host] = time.monotonic() + _COOLDOWN_SECONDS
+    logger.warning("[Fetch] Cooling down %s for %ss: %s", host, _COOLDOWN_SECONDS, reason)
+
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -41,7 +50,13 @@ def get_headers():
 
 
 def fetch_page(url: str, retries: int = 3, delay: float = 2.0, timeout: int = 20) -> str | None:
-    """带重试的 HTTP GET，返回 HTML 文本或 None"""
+    """Bound page retries and stop hitting a temporarily unavailable host."""
+    host = urlsplit(url).hostname or ""
+    if _HOST_COOLDOWN.get(host, 0) > time.monotonic():
+        logger.info("[Fetch] Skipping %s during cooldown", host)
+        return None
+    _HOST_COOLDOWN.pop(host, None)
+    transient_failure = False
     for attempt in range(1, retries + 1):
         try:
             resp = requests.get(
@@ -57,19 +72,29 @@ def fetch_page(url: str, retries: int = 3, delay: float = 2.0, timeout: int = 20
         except requests.exceptions.HTTPError as e:
             status = e.response.status_code if e.response is not None else 0
             logger.warning(f"[Fetch] HTTP {status} on {url} (attempt {attempt}/{retries})")
-            if status not in (429, 500, 502, 503, 504):
+            if status in (401, 403, 429):
+                _cooldown(host, f"HTTP {status}")
+                return None
+            if status not in (500, 502, 503, 504):
                 break
+            transient_failure = True
             if attempt < retries:
                 time.sleep(delay * attempt * 3)
         except requests.exceptions.ConnectionError:
             logger.warning(f"[Fetch] ConnectionError on {url} (attempt {attempt}/{retries})")
-            time.sleep(delay * attempt)
+            transient_failure = True
+            if attempt < retries:
+                time.sleep(delay * attempt)
         except requests.exceptions.Timeout:
             logger.warning(f"[Fetch] Timeout on {url} (attempt {attempt}/{retries})")
-            time.sleep(delay)
+            transient_failure = True
+            if attempt < retries:
+                time.sleep(delay)
         except Exception as e:
             logger.error(f"[Fetch] Unexpected error on {url}: {e}")
             break
+    if transient_failure:
+        _cooldown(host, "page retry budget exhausted")
     return None
 
 
