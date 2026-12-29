@@ -5,11 +5,11 @@ import sqlite3
 import os
 from datetime import datetime
 
-DB_PATH = os.path.join(os.path.dirname(__file__), 'data', 'price_monitor.db')
+DB_PATH = os.environ.get('PRICE_MONITOR_DB_PATH') or os.path.join(os.path.dirname(__file__), 'data', 'price_monitor.db')
 
 
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -18,7 +18,7 @@ def get_conn():
 
 def init_db():
     """初始化数据库表结构"""
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     conn = get_conn()
     c = conn.cursor()
 
@@ -116,6 +116,14 @@ def init_db():
     )
     """)
 
+    # Existing rows predate provenance tracking and may be simulated.
+    # Preserve them for audit, but never present them as verified live prices.
+    for table in ("price_snapshots", "price_history"):
+        columns = {row[1] for row in c.execute(f"PRAGMA table_info({table})")}
+        if "data_source" not in columns:
+            c.execute(f"ALTER TABLE {table} ADD COLUMN data_source TEXT NOT NULL DEFAULT 'unverified'")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_history_product_date ON price_history(product_code, date, channel)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_source_channel ON price_snapshots(data_source, channel, status)")
     conn.commit()
     conn.close()
     print(f"[DB] Initialized at {DB_PATH}")

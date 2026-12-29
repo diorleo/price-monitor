@@ -16,17 +16,36 @@ from .base import BaseScraper, fetch_page, match_product, extract_price_from_tex
 
 logger = logging.getLogger(__name__)
 
+# Reviewed 2026-12-28 against the public US catalog. A mapped title must
+# still match exactly; a changed handle/title or variant is not accepted.
+# No cross-generation aliases or inferred replacements for unavailable SKUs.
+OFFICIAL_ALIASES = {
+    "AS008": ("MOZA MTP Throttle Panel", "mtp-throttle", "MOZA MTP Throttle"),
+    "AS014": ("MOZA MTQ Throttle Panel", "mtq-throttle", "MOZA MTQ Throttle Quadrant"),
+    "AS009": ("MOZA MTLP Take-off Landing Panel", "mtlp-panel", "MOZA MTLP Panel"),
+    "RS091": ("MOZA R25 Ultra True Torque DD Wheel Base", "r25-ultra", "MOZA R25 Ultra True Torque Direct Drive Wheel Base"),
+    "RS056": ("MOZA GS V2P Formula Wheel", "gs-v2p-gt-wheel", "MOZA GS V2P GT Wheel"),
+    "RS068": ("MOZA FSR V2 Formula Wheel", "fsr2-formula-wheel", "MOZA FSR2 Formula Wheel"),
+    "RS064": ("MOZA Vision GS Steering Wheel", "vision-gs-wheel", "MOZA Vision GS Wheel"),
+    "RS060": ("MOZA TSW Steering Wheel", "tsw-truck-wheel", "MOZA TSW Truck Wheel"),
+    "RS096": ("MOZA Lamborghini REVUELTO Simracing Steering Wheel", "revuelto-sim-wheel", "Revuelto Sim-Racing Steering Wheel"),
+    "RS070": ("MOZA Lamborghini Essenza SCV12 Sim-Racing Steering Wheel", "lamborghini-essenza-scv12-wheel", "Essenza SCV12 Sim-Racing Steering Wheel"),
+    "RS066": ("MOZA CRP2 Pedals", "crp2-pedals", "MOZA CRP2 Load Cell Pedals (Throttle+Brake)"),
+    "RS082": ("MOZA mBooster Pedal Set", "mbooster-pedal-set", "MOZA mBooster Active Pedal Set (with CRP2 Throttle)"),
+}
+
+
 
 class MozaOfficialScraper(BaseScraper):
     channel_name = "MOZA Official"
-    channel_url = "https://mozaracing.com"
+    channel_url = "https://us.mozaracing.com"
 
     # Shopify collections 页面
-    COLLECTIONS_URL = "https://mozaracing.com/collections/all"
+    COLLECTIONS_URL = "https://us.mozaracing.com/collections/all"
     # Shopify JSON API（获取产品列表 JSON）
-    PRODUCTS_JSON_URL = "https://mozaracing.com/products.json"
+    PRODUCTS_JSON_URL = "https://us.mozaracing.com/products.json"
     # 分页参数
-    PRODUCTS_JSON_PAGED = "https://mozaracing.com/products.json?page={page}"
+    PRODUCTS_JSON_PAGED = "https://us.mozaracing.com/products.json?page={page}&limit=250"
 
     def scrape(self) -> list[dict]:
         """多策略获取全量产品列表，然后智能匹配"""
@@ -35,12 +54,8 @@ class MozaOfficialScraper(BaseScraper):
         # 策略 1: Shopify JSON API（最可靠）
         all_products.extend(self._fetch_from_json_api())
 
-        # 如果 JSON API 获取到足够产品，直接匹配
-        if len(all_products) < 10:
-            # 策略 2: 从 collections/all 页面解析
-            html = fetch_page(self.COLLECTIONS_URL, retries=self.retries, delay=self.delay)
-            if html:
-                all_products.extend(self._parse_collections_page(html))
+        # The US structured catalog exposes variant identities and current
+        # prices. On failure, return Missing instead of parsing ambiguous cards.
 
         # 去重
         seen = set()
@@ -59,66 +74,83 @@ class MozaOfficialScraper(BaseScraper):
             return [self._make_result(p['code'], p['name'], p['msrp'], None, fallback_url)
                     for p in self.products if p.get('status') == 'Active']
 
+        # Supply only explicitly reviewed aliases for the exact current
+        # local catalog name, stock-keeping handle and source variant title.
+        local = {p["code"]: p["name"] for p in self.products}
+        reverse = {(handle, title.casefold()): code for code, (name, handle, title) in OFFICIAL_ALIASES.items()
+                   if local.get(code) == name}
+        for item in unique:
+            alias = reverse.get((item.get("handle"), item["title"].casefold()))
+            if alias:
+                item["verified_catalog_code"] = alias
         return self._match_all_products(unique, fallback_url)
 
     def _fetch_from_json_api(self) -> list[dict]:
         """从 Shopify products.json API 获取产品列表"""
+        from .base import get_headers
+        import requests
         products = []
-        for page in range(1, 6):  # 最多 5 页
-            url = self.PRODUCTS_JSON_PAGED.format(page=page)
+        with requests.Session() as session:
             try:
-                from .base import get_headers
-                import requests
-                resp = requests.get(url, headers=get_headers(), timeout=20)
-                resp.raise_for_status()
-                data = resp.json()
-                page_products = data.get('products', [])
-                if not page_products:
-                    logger.info(f"[MOZA Official] JSON API page {page}: no products, stopping")
-                    break
-
-                for prod in page_products:
-                    parsed = self._parse_shopify_json_product(prod)
-                    if parsed:
-                        products.append(parsed)
-
-                logger.info(f"[MOZA Official] JSON API page {page}: {len(page_products)} products")
-            except Exception as e:
-                logger.debug(f"[MOZA Official] JSON API page {page} failed: {e}")
-                break
-
+                landing = session.get(self.COLLECTIONS_URL, headers=get_headers(), timeout=20)
+                landing.raise_for_status()
+                if not landing.url.startswith("https://us.mozaracing.com/"):
+                    return []
+                currency = re.search(r"Shopify\.currency\s*=\s*(\{[^}]+\})", landing.text)
+                if not currency or json.loads(currency.group(1)).get("active") != "USD":
+                    logger.warning("[MOZA Official] USD currency not verified")
+                    return []
+            except (requests.RequestException, ValueError) as exc:
+                logger.warning("[MOZA Official] Cannot verify USD storefront: %s", exc)
+                return []
+            for page in range(1, 11):
+                try:
+                    resp = session.get(self.PRODUCTS_JSON_PAGED.format(page=page),
+                                       headers=get_headers(), timeout=20)
+                    resp.raise_for_status()
+                    if not resp.url.startswith("https://us.mozaracing.com/"):
+                        return []
+                    batch = resp.json().get("products", [])
+                    if not isinstance(batch, list):
+                        return []
+                    for prod in batch:
+                        products.extend(self._parse_shopify_json_variants(prod))
+                    logger.info("[MOZA Official] JSON page %s: %s products", page, len(batch))
+                    if len(batch) < 250:
+                        break
+                except (requests.RequestException, ValueError) as exc:
+                    logger.warning("[MOZA Official] Catalog incomplete: %s", exc)
+                    return []
         return products
 
-    def _parse_shopify_json_product(self, prod: dict) -> dict | None:
-        """解析 Shopify JSON API 单个产品"""
-        title = prod.get('title', '')
-        if not title:
-            return None
-
-        # Shopify 产品 handle → URL
-        handle = prod.get('handle', '')
-        url = f"https://mozaracing.com/products/{handle}" if handle else ''
-
-        # 从 variants 提取价格（取第一个 variant）
-        price = None
-        variants = prod.get('variants', [])
-        if variants and isinstance(variants, list):
-            v = variants[0]
-            # Shopify price 格式: "149.00" (字符串)
-            price_str = str(v.get('price', '') or v.get('compare_at_price', ''))
-            if price_str:
-                price = extract_price_from_text(price_str)
-                if price is None:
-                    try:
-                        price = float(price_str)
-                    except ValueError:
-                        pass
-
-        return {
-            'title': title,
-            'price': price,
-            'url': url,
-        }
+    def _parse_shopify_json_variants(self, prod: dict) -> list[dict]:
+        """Keep each available variant separate; never substitute compare-at price."""
+        title = prod.get("title", "")
+        handle = prod.get("handle", "")
+        if not title or not handle:
+            return []
+        variants = prod.get("variants") or []
+        if not isinstance(variants, list):
+            return []
+        results = []
+        for v in variants:
+            if not isinstance(v, dict) or v.get("available") is not True:
+                continue
+            price = extract_price_from_text(str(v.get("price") or ""))
+            if price is None:
+                continue
+            variant_title = str(v.get("title") or "").strip()
+            full_title = title if variant_title.casefold() in {"", "default title"} else f"{title} {variant_title}"
+            # Multiple variants require a stable distinct source identifier.
+            variant_id = v.get("id")
+            if len(variants) > 1 and not isinstance(variant_id, int):
+                continue
+            url = f"https://us.mozaracing.com/products/{handle}"
+            if len(variants) > 1:
+                url += f"?variant={variant_id}"
+            results.append({"title": full_title, "price": price, "url": url,
+                            "sku": v.get("sku"), "handle": handle, "source_official": True})
+        return results
 
     def _parse_collections_page(self, html: str) -> list[dict]:
         """从 collections/all 页面 HTML 解析产品"""

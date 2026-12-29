@@ -3,6 +3,12 @@ app.py — MOZA RACING US Price Monitor 后端服务
 Flask + APScheduler + SQLite
 """
 import json
+import math
+import re
+import sqlite3
+import hmac
+from contextlib import closing
+from urllib.parse import urlsplit
 import csv
 import io
 import logging
@@ -30,7 +36,51 @@ logger = logging.getLogger(__name__)
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _WEBAPP = os.path.join(_HERE, '..', 'webapp')
 app = Flask(__name__, static_folder=_WEBAPP, static_url_path='')
-CORS(app)  # 允许前端跨域调用
+# Same-origin by default; explicitly allow additional trusted frontend origins.
+_extra_origins = [v.strip() for v in os.environ.get("PRICE_MONITOR_ALLOWED_ORIGINS", "").split(",") if v.strip()]
+if _extra_origins:
+    CORS(app, origins=_extra_origins)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+
+
+@app.before_request
+def protect_mutations():
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc != request.host and origin not in _extra_origins:
+        return jsonify(error="Origin not allowed"), 403
+    token = os.environ.get("PRICE_MONITOR_WRITE_TOKEN")
+    if token and not hmac.compare_digest(request.headers.get("Authorization", ""), f"Bearer {token}"):
+        return jsonify(error="Write token required"), 401
+
+
+def bounded_arg(name, default, maximum):
+    return min(maximum, max(1, request.args.get(name, default, type=int)))
+
+
+def json_object():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object")
+    return data
+
+
+def product_values(data):
+    code, name = data.get("code"), data.get("name")
+    if not isinstance(code, str) or not code.strip() or not isinstance(name, str) or not name.strip():
+        raise ValueError("Code and name must not be empty")
+    msrp = float(data["msrp"])
+    if not math.isfinite(msrp) or msrp <= 0:
+        raise ValueError("MSRP must be a positive finite number")
+    return code.strip(), name.strip(), data.get("catalog", ""), msrp, data.get("status", "Active")
+
+
+def csv_safe(value):
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
 
 # ── 安全头（覆盖 Render 默认 CSP，允许 Chart.js 正常运行）──────────────────
 @app.after_request
@@ -48,13 +98,25 @@ def _relax_csp(response):
 
 # ── APScheduler ──────────────────────────────────────────────────────────────
 scheduler = BackgroundScheduler(daemon=True)
-scheduler.start()
-atexit.register(lambda: scheduler.shutdown())
+if os.environ.get('PRICE_MONITOR_SKIP_SCHEDULER') != '1':
+    scheduler.start()
+    atexit.register(scheduler.shutdown)
 
 crawl_lock = threading.Lock()
 
 
 # ── 首页 ─────────────────────────────────────────────────────────────────────
+@app.get("/healthz")
+def healthz():
+    """Readiness check: no write or upstream crawl on health probes."""
+    try:
+        with closing(get_conn()) as conn:
+            conn.execute("SELECT 1 FROM products LIMIT 1").fetchone()
+        return jsonify(status="ok", service="price-monitor", commit=os.environ.get("RENDER_GIT_COMMIT", "")[:12])
+    except sqlite3.Error:
+        return jsonify(status="unavailable", service="price-monitor"), 503
+
+
 @app.route('/')
 def index():
     return app.send_static_file('index.html')
@@ -72,12 +134,12 @@ def api_dashboard():
     total_channels = c.execute("SELECT COUNT(*) FROM channels WHERE status='Active'").fetchone()[0]
 
     anomalies = c.execute(
-        "SELECT COUNT(*) FROM price_snapshots WHERE status NOT IN ('Normal', 'Missing')"
+        "SELECT COUNT(*) FROM price_snapshots WHERE data_source != 'unverified' AND status NOT IN ('Normal', 'Missing')"
     ).fetchone()[0]
 
     # ── 完整状态分布（供前端环形图使用，避免前端硬编码为 0）──
     status_rows = c.execute(
-        "SELECT status, COUNT(*) AS cnt FROM price_snapshots GROUP BY status"
+        "SELECT status, COUNT(*) AS cnt FROM price_snapshots WHERE data_source != 'unverified' GROUP BY status"
     ).fetchall()
     status_counts = {"Normal": 0, "Low": 0, "High": 0,
                      "Critical": 0, "Missing": 0, "Unauthorized": 0}
@@ -91,20 +153,19 @@ def api_dashboard():
     # ── 最近一次爬取时间：优先取价格快照的 MAX(crawl_time)，
     #    这样即使清空任务日志，也不会丢失「Last Crawl」指示 ──
     last_crawl = c.execute(
-        "SELECT MAX(crawl_time) AS t FROM price_snapshots"
+        "SELECT MAX(crawl_time) AS t FROM price_snapshots WHERE data_source != 'unverified'"
     ).fetchone()['t']
 
     last_log = c.execute(
         "SELECT start_time, end_time FROM task_logs WHERE status!='running' ORDER BY id DESC LIMIT 1"
     ).fetchone()
-    if not last_crawl and last_log:
-        last_crawl = last_log['end_time']
+    # A failed task is not proof of a successful price observation.
 
     # 各渠道异常数统计
     channel_anomalies = c.execute("""
         SELECT channel, COUNT(*) as cnt
         FROM price_snapshots
-        WHERE status NOT IN ('Normal', 'Missing')
+        WHERE data_source != 'unverified' AND status NOT IN ('Normal', 'Missing')
         GROUP BY channel
         ORDER BY cnt DESC
     """).fetchall()
@@ -114,14 +175,18 @@ def api_dashboard():
         SELECT channel, product_code, product_name, msrp, listing_price,
                price_diff, diff_pct, status, product_url, crawl_time
         FROM price_snapshots
-        WHERE status NOT IN ('Normal', 'Missing')
+        WHERE data_source != 'unverified' AND status NOT IN ('Normal', 'Missing')
         ORDER BY ABS(diff_pct) DESC
         LIMIT 10
     """).fetchall()
 
+    unverified = c.execute("SELECT COUNT(*) FROM price_snapshots WHERE data_source='unverified'").fetchone()[0]
+    last_task = c.execute("SELECT status, end_time FROM task_logs ORDER BY id DESC LIMIT 1").fetchone()
     conn.close()
 
     return jsonify({
+        "unverified_listings": unverified,
+        "last_task_status": last_task["status"] if last_task else None,
         "total_products": total_products,
         "total_channels": total_channels,
         "anomalies": anomalies,
@@ -148,8 +213,8 @@ def api_prices():
     channel = request.args.get('channel', '')
     status = request.args.get('status', '')
     catalog = request.args.get('catalog', '')
-    page = max(1, int(request.args.get('page', 1)))
-    page_size = min(200, int(request.args.get('page_size', 50)))
+    page = bounded_arg('page', 1, 1_000_000)
+    page_size = bounded_arg('page_size', 50, 200)
 
     # ── 排序：白名单校验，防止 SQL 注入 ──
     sort_field = request.args.get('sort', '')
@@ -181,7 +246,7 @@ def api_prices():
     conn = get_conn()
     c = conn.cursor()
 
-    where = []
+    where = ["ps.data_source != 'unverified'"]
     params = []
     if q:
         where.append("(ps.product_code LIKE ? OR ps.product_name LIKE ? OR ps.channel LIKE ?)")
@@ -233,7 +298,7 @@ def api_prices():
 def api_history():
     product_code = request.args.get('product_code', '')
     channel = request.args.get('channel', '')
-    days = min(365, int(request.args.get('days', 30)))
+    days = bounded_arg('days', 30, 365)
 
     if not product_code:
         return jsonify({"error": "product_code required"}), 400
@@ -241,7 +306,7 @@ def api_history():
     conn = get_conn()
     c = conn.cursor()
 
-    where = ["product_code = ?"]
+    where = ["product_code = ?", "data_source = 'real'"]
     params = [product_code]
     if channel:
         where.append("channel = ?")
@@ -253,7 +318,7 @@ def api_history():
     params.append(cutoff)
 
     rows = c.execute(
-        f"""SELECT date, channel, listing_price, msrp, diff_pct, status, crawl_time
+        f"""SELECT date, channel, listing_price, msrp, diff_pct, status, crawl_time, data_source
             FROM price_history
             WHERE {' AND '.join(where)}
             ORDER BY date ASC, channel ASC""",
@@ -292,12 +357,12 @@ def api_products():
 
 @app.route('/api/products', methods=['POST'])
 def api_product_create():
-    d = request.get_json()
     conn = get_conn()
     try:
+        d = json_object()
         conn.execute(
             "INSERT INTO products(code,name,catalog,msrp,status) VALUES(?,?,?,?,?)",
-            (d['code'], d['name'], d.get('catalog', ''), float(d['msrp']), d.get('status', 'Active'))
+            product_values(d)
         )
         conn.commit()
         row = conn.execute("SELECT * FROM products WHERE code=?", (d['code'],)).fetchone()
@@ -310,16 +375,16 @@ def api_product_create():
 
 @app.route('/api/products/<int:pid>', methods=['PUT'])
 def api_product_update(pid):
-    d = request.get_json()
     conn = get_conn()
     try:
+        d = json_object()
         conn.execute(
             "UPDATE products SET code=?,name=?,catalog=?,msrp=?,status=?,updated_at=datetime('now') WHERE id=?",
-            (d['code'], d['name'], d.get('catalog', ''), float(d['msrp']), d.get('status', 'Active'), pid)
+            (*product_values(d), pid)
         )
-        conn.commit()
         row = conn.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
-        return jsonify(dict(row))
+        conn.commit()
+        return jsonify(dict(row)) if row else (jsonify(error='Product not found'), 404)
     except Exception as e:
         return jsonify({"error": str(e)}), 400
     finally:
@@ -329,9 +394,12 @@ def api_product_update(pid):
 @app.route('/api/products/<int:pid>', methods=['DELETE'])
 def api_product_delete(pid):
     conn = get_conn()
-    conn.execute("DELETE FROM products WHERE id=?", (pid,))
-    conn.commit()
-    conn.close()
+    with closing(conn), conn:
+        row = conn.execute("SELECT code FROM products WHERE id=?", (pid,)).fetchone()
+        if not row:
+            return jsonify(error="Product not found"), 404
+        conn.execute("DELETE FROM price_snapshots WHERE product_code=?", (row["code"],))
+        conn.execute("DELETE FROM products WHERE id=?", (pid,))
     return jsonify({"ok": True})
 
 
@@ -348,9 +416,9 @@ def api_channels():
 
 @app.route('/api/channels', methods=['POST'])
 def api_channel_create():
-    d = request.get_json()
     conn = get_conn()
     try:
+        d = json_object()
         conn.execute(
             "INSERT INTO channels(name,url,listing_url,type,freq,status,note) VALUES(?,?,?,?,?,?,?)",
             (d['name'], d['url'], d.get('listing_url', ''), d.get('type', 'Authorized'),
@@ -367,9 +435,9 @@ def api_channel_create():
 
 @app.route('/api/channels/<int:cid>', methods=['PUT'])
 def api_channel_update(cid):
-    d = request.get_json()
     conn = get_conn()
     try:
+        d = json_object()
         conn.execute(
             "UPDATE channels SET name=?,url=?,listing_url=?,type=?,freq=?,status=?,note=? WHERE id=?",
             (d['name'], d['url'], d.get('listing_url', ''), d.get('type', 'Authorized'),
@@ -377,7 +445,7 @@ def api_channel_update(cid):
         )
         conn.commit()
         row = conn.execute("SELECT * FROM channels WHERE id=?", (cid,)).fetchone()
-        return jsonify(dict(row))
+        return jsonify(dict(row)) if row else (jsonify(error='Channel not found'), 404)
     except Exception as e:
         return jsonify({"error": str(e)}), 400
     finally:
@@ -387,10 +455,10 @@ def api_channel_update(cid):
 @app.route('/api/channels/<int:cid>', methods=['DELETE'])
 def api_channel_delete(cid):
     conn = get_conn()
-    conn.execute("DELETE FROM channels WHERE id=?", (cid,))
-    conn.commit()
-    conn.close()
-    return jsonify({"ok": True})
+    with closing(conn), conn:
+        conn.execute("DELETE FROM price_snapshots WHERE channel_id=?", (cid,))
+        deleted = conn.execute("DELETE FROM channels WHERE id=?", (cid,)).rowcount
+    return jsonify({"ok": True}) if deleted else (jsonify(error="Channel not found"), 404)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -398,7 +466,7 @@ def api_channel_delete(cid):
 # ═══════════════════════════════════════════════════════════════════════════════
 @app.route('/api/tasks', methods=['GET'])
 def api_tasks():
-    limit = min(100, int(request.args.get('limit', 20)))
+    limit = bounded_arg('limit', 20, 100)
     conn = get_conn()
     rows = conn.execute(
         "SELECT * FROM task_logs ORDER BY id DESC LIMIT ?", (limit,)
@@ -419,7 +487,7 @@ def api_tasks():
 def api_tasks_clear():
     """清空所有任务日志（前端 Clear Logs 按钮）"""
     conn = get_conn()
-    conn.execute("DELETE FROM task_logs")
+    conn.execute("DELETE FROM task_logs WHERE status != 'running'")
     conn.commit()
     conn.close()
     return jsonify({"ok": True, "deleted": "all"})
@@ -433,28 +501,30 @@ def api_crawl():
     if not crawl_lock.acquire(blocking=False):
         return jsonify({"error": "Crawl already in progress"}), 409
 
-    conn = get_conn()
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    today_label = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    c = conn.cursor()
-    c.execute(
-        "INSERT INTO task_logs(title, status, start_time, details) VALUES(?,?,?,?)",
-        (f"Manual Crawl — {today_label}", "running", now, "Crawl triggered manually via API.")
-    )
-    task_id = c.lastrowid
-    conn.commit()
-    conn.close()
-
-    def _do_crawl():
-        try:
-            run_crawl(task_id)
-        finally:
-            crawl_lock.release()
-
-    t = threading.Thread(target=_do_crawl, daemon=True)
-    t.start()
-
+    try:
+        task_id = _create_task("Manual", "Crawl triggered manually via API.")
+        threading.Thread(target=_run_locked_crawl, args=(task_id,), daemon=True).start()
+    except Exception:
+        crawl_lock.release()
+        logger.exception("Could not start crawl")
+        return jsonify(error="Could not start crawl"), 500
     return jsonify({"ok": True, "task_id": task_id, "message": "Crawl started"})
+
+
+def _create_task(kind, details):
+    now = datetime.now(timezone.utc)
+    with closing(get_conn()) as conn, conn:
+        return conn.execute(
+            "INSERT INTO task_logs(title,status,start_time,details) VALUES(?,?,?,?)",
+            (f"{kind} Crawl — {now:%Y-%m-%d}", "running", now.strftime("%Y-%m-%d %H:%M:%S UTC"), details),
+        ).lastrowid
+
+
+def _run_locked_crawl(task_id):
+    try:
+        run_crawl(task_id)
+    finally:
+        crawl_lock.release()
 
 
 @app.route('/api/crawl/status', methods=['GET'])
@@ -499,14 +569,28 @@ def api_settings_get():
 
 @app.route('/api/settings', methods=['POST'])
 def api_settings_set():
-    d = request.get_json()
-    conn = get_conn()
-    for k, v in d.items():
-        conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, str(v)))
-    conn.commit()
-    conn.close()
-    _reschedule_cron()
-    return jsonify({"ok": True})
+    try:
+        data = json_object()
+        with closing(get_conn()) as conn, conn:
+            current = dict(conn.execute("SELECT key,value FROM settings").fetchall())
+            if set(data) - set(current):
+                raise ValueError("Unknown settings")
+            updated = {**current, **{k: str(v) for k, v in data.items()}}
+            if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", updated["crawl_time"]):
+                raise ValueError("Invalid crawl time")
+            if updated["tz"] not in {"ET", "CT", "MT", "PT", "UTC"}:
+                raise ValueError("Invalid timezone")
+            if not 1 <= int(updated["retry"]) <= 5 or not 0.5 <= float(updated["delay"]) <= 60:
+                raise ValueError("Retry must be 1–5 and delay must be 0.5–60 seconds")
+            low, high, critical = (float(updated[k]) for k in ("thresh_low", "thresh_high", "thresh_critical"))
+            if not (0 < low < critical <= 100 and 0 < high <= 1000):
+                raise ValueError("Invalid price thresholds")
+            conn.executemany("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                             [(k, updated[k]) for k in data])
+        _reschedule_cron()
+        return jsonify(ok=True)
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify(error=str(exc)), 400
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -515,17 +599,19 @@ def api_settings_set():
 @app.route('/api/export', methods=['GET'])
 def api_export():
     fmt = request.args.get('format', 'csv').lower()
+    if fmt != 'csv':
+        return jsonify(error='Only CSV export is supported'), 400
     channel = request.args.get('channel', '')
     status = request.args.get('status', '')
     q = request.args.get('q', '').strip()
     catalog = request.args.get('catalog', '')
 
-    where, params = [], []
+    where, params = ["ps.data_source != 'unverified'"], []
     if channel:
         where.append("channel = ?")
         params.append(channel)
     if status:
-        where.append("status = ?")
+        where.append("ps.status = ?")
         params.append(status)
     if q:
         where.append("(product_code LIKE ? OR product_name LIKE ? OR channel LIKE ?)")
@@ -554,14 +640,14 @@ def api_export():
     writer.writerow(["Channel", "Product Code", "Product Name", "Category", "MSRP",
                      "Listing Price", "Price Diff", "Diff %", "Status", "URL", "Crawl Time"])
     for r in rows:
-        writer.writerow([
+        writer.writerow([csv_safe(v) for v in [
             r['channel'], r['product_code'], r['product_name'], r['catalog'] or '',
             f"${r['msrp']:.2f}" if r['msrp'] else '',
             f"${r['listing_price']:.2f}" if r['listing_price'] else 'N/A',
             f"${r['price_diff']:.2f}" if r['price_diff'] is not None else 'N/A',
             f"{r['diff_pct']:.1f}%" if r['diff_pct'] is not None else 'N/A',
             r['status'], r['product_url'] or '', r['crawl_time']
-        ])
+        ]])
 
     date_str = datetime.now().strftime("%Y%m%d")
     filename = f"moza_price_monitor_{date_str}.csv"
@@ -582,22 +668,13 @@ def _scheduled_crawl():
     if not crawl_lock.acquire(blocking=False):
         logger.warning("[Scheduler] Crawl already running, skipping scheduled run")
         return
-    conn = get_conn()
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    today_label = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    c = conn.cursor()
-    c.execute(
-        "INSERT INTO task_logs(title, status, start_time, details) VALUES(?,?,?,?)",
-        (f"Scheduled Crawl — {today_label}", "running", now, "Automatic daily crawl.")
-    )
-    task_id = c.lastrowid
-    conn.commit()
-    conn.close()
     try:
-        run_crawl(task_id)
-        logger.info(f"[Scheduler] Crawl task {task_id} completed")
-    finally:
+        task_id = _create_task("Scheduled", "Automatic daily crawl.")
+    except Exception:
         crawl_lock.release()
+        logger.exception("Could not create scheduled crawl task")
+        return
+    _run_locked_crawl(task_id)
 
 
 def _reschedule_cron():
@@ -623,7 +700,6 @@ def _reschedule_cron():
     except ValueError:
         hour, minute = '8', '0'
 
-    scheduler.remove_all_jobs()
     scheduler.add_job(
         _scheduled_crawl,
         trigger=CronTrigger(hour=int(hour), minute=int(minute), timezone=tz_name),
@@ -638,6 +714,9 @@ def _reschedule_cron():
 try:
     init_db()
     seed_defaults()
+    # A previous process may have exited during a crawl.
+    with closing(get_conn()) as conn, conn:
+        conn.execute("UPDATE task_logs SET status='failed', details='Interrupted by server restart' WHERE status='running'")
     _reschedule_cron()
     logger.info("Database and scheduler initialized successfully")
 except Exception as e:
