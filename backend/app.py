@@ -21,7 +21,8 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 import atexit
 
-from database import init_db, seed_defaults, get_conn
+from database import DB_PATH, init_db, seed_defaults, get_conn
+from backup import bootstrap_from_archive
 from crawl_engine import run_crawl
 
 # ── 日志 ────────────────────────────────────────────────────────────────────
@@ -712,6 +713,8 @@ def _reschedule_cron():
 # ── 启动 ─────────────────────────────────────────────────────────────────────
 # 初始化数据库（gunicorn 启动时也会执行，用 try/except 防止启动崩溃）
 try:
+    if bootstrap_from_archive(DB_PATH, os.environ.get("PRICE_MONITOR_BOOTSTRAP_ARCHIVE")):
+        logger.info("Restored verified API snapshot into fresh database")
     init_db()
     seed_defaults()
     # A previous process may have exited during a crawl.
@@ -721,6 +724,7 @@ try:
     logger.info("Database and scheduler initialized successfully")
 except Exception as e:
     logger.error(f"Startup error: {e}", exc_info=True)
+    raise
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
