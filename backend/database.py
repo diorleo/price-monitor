@@ -8,8 +8,8 @@ from datetime import datetime
 DB_PATH = os.environ.get('PRICE_MONITOR_DB_PATH') or os.path.join(os.path.dirname(__file__), 'data', 'price_monitor.db')
 
 
-def get_conn():
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+def get_conn(path=None):
+    conn = sqlite3.connect(path or DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout=30000")
@@ -21,10 +21,11 @@ def get_conn():
     return conn
 
 
-def init_db():
+def init_db(path=None):
     """初始化数据库表结构"""
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    conn = get_conn()
+    path = path or DB_PATH
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    conn = get_conn(path)
     c = conn.cursor()
     # Configure rollback journaling once at startup instead of changing WAL
     # mode on every concurrent connection.
@@ -140,12 +141,12 @@ def init_db():
     c.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_source_channel ON price_snapshots(data_source, channel, status)")
     conn.commit()
     conn.close()
-    print(f"[DB] Initialized at {DB_PATH}")
+    print(f"[DB] Initialized at {path}")
 
 
-def seed_defaults():
+def seed_defaults(path=None):
     """写入默认产品和渠道数据（如果表为空）"""
-    conn = get_conn()
+    conn = get_conn(path)
     c = conn.cursor()
 
     # 检查产品表是否已有数据
