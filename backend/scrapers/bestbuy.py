@@ -17,6 +17,8 @@ import logging
 from bs4 import BeautifulSoup
 from .base import distinct_offers, BaseScraper, fetch_page, match_product
 
+from .structured_offers import extract_structured_offers
+
 logger = logging.getLogger(__name__)
 
 
@@ -90,9 +92,7 @@ class BestBuyScraper(BaseScraper):
         # ── 策略 3: 用 CSS 选择器解析 HTML ──
         products.extend(self._extract_from_html(html))
 
-        # ── 策略 4: 用正则从 HTML 中提取产品链接和价格 ──
-        if not products:
-            products.extend(self._extract_with_regex(html))
+        # No cross-card text/proximity price guesses.
 
         # 去重（按 URL 或标题）
         unique = distinct_offers(products)
@@ -161,65 +161,8 @@ class BestBuyScraper(BaseScraper):
         return products
 
     def _extract_from_json_ld(self, html: str) -> list[dict]:
-        """从 JSON-LD 结构化数据中提取产品数据"""
-        products = []
-        try:
-            soup = BeautifulSoup(html, 'html.parser')
-            scripts = soup.find_all('script', type='application/ld+json')
-            for script in scripts:
-                if not script.string:
-                    continue
-                try:
-                    data = json.loads(script.string)
-                except json.JSONDecodeError:
-                    continue
-
-                items = data if isinstance(data, list) else [data]
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    # 可能在 @graph 里
-                    if '@graph' in item:
-                        items.extend(item['@graph'])
-                        continue
-                    if item.get('@type') not in ('Product', 'ItemList'):
-                        continue
-
-                    if item.get('@type') == 'ItemList' and 'itemListElement' in item:
-                        for el in item['itemListElement']:
-                            prod = el.get('item', el)
-                            self._parse_json_ld_product(prod, products)
-                    else:
-                        self._parse_json_ld_product(item, products)
-        except Exception as e:
-            logger.debug(f"[BestBuy] JSON-LD extraction failed: {e}")
-
-        return products
-
-    def _parse_json_ld_product(self, item: dict, products: list):
-        """解析单个 JSON-LD 产品对象"""
-        title = item.get('name', '')
-        if not title:
-            return
-        price = None
-        offers = item.get('offers', {})
-        if isinstance(offers, dict):
-            price = offers.get('price')
-            availability = offers.get('availability', '')
-        elif isinstance(offers, list) and offers:
-            price = offers[0].get('price')
-            availability = offers[0].get('availability', '')
-        else:
-            availability = ''
-        url = item.get('url', '')
-        in_stock = 'InStock' in availability or 'in stock' in availability.lower()
-        products.append({
-            'title': title,
-            'price': float(price) if price else None,
-            'url': url,
-            'sku': str(item.get('sku', '')),
-            'in_stock': in_stock,
-        })
+        """Only explicit, product-linked USD offers from retailer structured data."""
+        return extract_structured_offers(html, self.channel_url, '/(?:product/.+|site/.+\\.p)')
 
     def _extract_from_html(self, html: str) -> list[dict]:
         """用 CSS 选择器从 HTML 中提取产品数据"""

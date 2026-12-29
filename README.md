@@ -164,3 +164,22 @@ python backend/backup.py restore-api --archive /private/price-production-crawl.z
 若平台提供私有挂载的 API 归档（ZIP 或后缀为 `.b64` 的 base64 文本 ZIP，后者兼容 Render plaintext Secret File），可设置 `PRICE_MONITOR_BOOTSTRAP_ARCHIVE` 为该文件路径。在目标 DB 不存在时导入，已存在时不会覆盖；无效归档会阻止启动并由健康检查反映。切勿把实际档案或凭证提交到公开 GitHub。恢复机制不等于免费实例的自动持久化，仍需独立持久存储、定期备份及恢复演练。
 
 免费实例也可通过私有环境配置恢复，适用于没有 Secret File 上传能力的运维系统。设置 `PRICE_MONITOR_CHECKPOINT_PARTS` 为 base64 ZIP 分片总数、`PRICE_MONITOR_CHECKPOINT_SHA256` 为原始 ZIP 的 SHA-256、`PRICE_MONITOR_CHECKPOINT_001` 等为顺序分片（单片最多 8192 字符）。仅在目标 DB 不存在时恢复；与文件方式二选一。实际值不得记录到日志或公开仓库。这是最近一次私有检查点，不是自动持久化。
+
+### P3: price-source diagnostics and structured offers
+
+Task logs now distinguish successful HTML responses, HTTP errors, connection
+failures, timeouts, verification challenges and cooldown skips. Counts describe
+requests, not SKU counts. A successful HTML response with zero verified quotes
+is reported as no unambiguous matching quote. Some channels use different
+collection APIs and may not expose HTTP evidence through this shared fetcher.
+
+Best Buy, B&H Photo, Newegg, Adorama and Walmart share a conservative
+Schema.org Product/Offer parser: explicit USD price, retailer product URL,
+no range/aggregate prices, no explicitly unavailable or used offers; conflicting
+quotes are left to the identity resolver. Nearby-text regex price guessing is
+not used. Normal page/card parsing remains supported.
+
+Verification challenges and access-denied responses are not bypassed. A zero
+quote result due to network or retailer access restrictions is not evidence
+that the retailer lacks the product. These changes do not require a paid proxy,
+external API, database, or new Render service.

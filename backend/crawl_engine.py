@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from database import get_conn
 from scrapers import get_scraper
+from scrapers.base import capture_fetch_evidence, describe_fetch_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -115,20 +116,25 @@ def run_crawl(task_id: int) -> dict:
         for channel_index, channel in enumerate(channels, 1):
             name = channel["name"]
             results = []
-            try:
-                scraper = get_scraper(name, products, delay=float(settings.get("delay", 2)),
-                                      retries=int(settings.get("retry", 3)))
-                if scraper is None:
-                    raise ValueError("No registered scraper")
-                results = scraper.scrape() or []
-            except Exception as exc:
-                logger.warning("Crawl failed for %s: %s", name, exc)
-                errors.append(f"{name}: crawl failed")
+            with capture_fetch_evidence() as evidence:
+                try:
+                    scraper = get_scraper(name, products, delay=float(settings.get("delay", 2)),
+                                          retries=int(settings.get("retry", 3)))
+                    if scraper is None:
+                        raise ValueError("No registered scraper")
+                    results = scraper.scrape() or []
+                except Exception as exc:
+                    logger.warning("Crawl failed for %s: %s", name, exc)
+                    errors.append(f"{name}: crawl failed")
             normalized = _normalize_results(products, channel, results, thresholds)
             observations.extend(normalized)
             missing = sum(row[11] == "unavailable" for row in normalized)
             if missing:
-                errors.append(f"{name}: {missing}/{len(normalized)} prices unavailable")
+                reason = describe_fetch_evidence(evidence)
+                if evidence.get("page_ok") and not any(r[11] == "real" for r in normalized):
+                    reason += "; no unambiguous matching quote"
+                errors.append(f"{name}: {missing}/{len(normalized)} prices unavailable"
+                              + (f" ({reason})" if reason else ""))
             # Report progress without replacing the current price snapshot.
             real_so_far = sum(row[11] == "real" for row in observations)
             with closing(get_conn()) as conn, conn:

@@ -14,6 +14,8 @@ import logging
 from bs4 import BeautifulSoup
 from .base import distinct_offers, BaseScraper, fetch_page, extract_price_from_text
 
+from .structured_offers import extract_structured_offers
+
 logger = logging.getLogger(__name__)
 
 
@@ -74,9 +76,7 @@ class AdoramaScraper(BaseScraper):
         if not products:
             products.extend(self._extract_from_html(html))
 
-        # 策略 3: 正则回退
-        if not products:
-            products.extend(self._extract_with_regex(html))
+        # No cross-card text/proximity price guesses.
 
         # 去重
         unique = distinct_offers(products)
@@ -84,52 +84,8 @@ class AdoramaScraper(BaseScraper):
         return unique
 
     def _extract_from_json_ld(self, html: str) -> list[dict]:
-        """从 JSON-LD 提取产品"""
-        products = []
-        try:
-            soup = BeautifulSoup(html, 'html.parser')
-            scripts = soup.find_all('script', type='application/ld+json')
-            for script in scripts:
-                if not script.string:
-                    continue
-                try:
-                    data = json.loads(script.string)
-                except json.JSONDecodeError:
-                    continue
-
-                items = data if isinstance(data, list) else [data]
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    if '@graph' in item:
-                        items.extend(item['@graph'])
-                        continue
-                    if item.get('@type') == 'ItemList' and 'itemListElement' in item:
-                        for el in item['itemListElement']:
-                            prod = el.get('item', el)
-                            if isinstance(prod, dict) and prod.get('name'):
-                                offers = prod.get('offers', {})
-                                price = offers.get('price') if isinstance(offers, dict) else None
-                                url = prod.get('url', '')
-                                products.append({
-                                    'title': prod.get('name', ''),
-                                    'price': float(price) if price else None,
-                                    'url': url,
-                                })
-                    elif item.get('@type') == 'Product':
-                        offers = item.get('offers', {})
-                        price = offers.get('price') if isinstance(offers, dict) else None
-                        url = item.get('url', '')
-                        if item.get('name'):
-                            products.append({
-                                'title': item.get('name', ''),
-                                'price': float(price) if price else None,
-                                'url': url,
-                            })
-        except Exception as e:
-            logger.debug(f"[Adorama] JSON-LD extraction failed: {e}")
-
-        return products
+        """Only explicit, product-linked USD offers from retailer structured data."""
+        return extract_structured_offers(html, self.channel_url, '/(?:adorama/.+|[^/]+\\.html)')
 
     def _extract_from_html(self, html: str) -> list[dict]:
         """用 CSS 选择器提取"""
