@@ -15,7 +15,7 @@ import re
 import json
 import logging
 from bs4 import BeautifulSoup
-from .base import BaseScraper, fetch_page, match_product
+from .base import distinct_offers, BaseScraper, fetch_page, match_product
 
 logger = logging.getLogger(__name__)
 
@@ -64,16 +64,7 @@ class BestBuyScraper(BaseScraper):
                 logger.info(f"[BestBuy] {query} page {page}: found {len(page_products)} products")
 
         # ── SKU 去重 ──
-        seen_skus = set()
-        unique_products = []
-        for p in all_products:
-            sku = p.get('sku', '')
-            url = p.get('url', '')
-            # 优先用 SKU 去重，没有 SKU 时用 URL
-            dedup_key = sku if sku else url
-            if dedup_key and dedup_key not in seen_skus:
-                seen_skus.add(dedup_key)
-                unique_products.append(p)
+        unique_products = distinct_offers(all_products)
 
         logger.info(f"[BestBuy] Total unique products after dedup: {len(unique_products)}")
 
@@ -104,13 +95,7 @@ class BestBuyScraper(BaseScraper):
             products.extend(self._extract_with_regex(html))
 
         # 去重（按 URL 或标题）
-        seen = set()
-        unique = []
-        for p in products:
-            key = p.get('url', '') or p.get('title', '')
-            if key and key not in seen:
-                seen.add(key)
-                unique.append(p)
+        unique = distinct_offers(products)
 
         return unique
 

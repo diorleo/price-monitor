@@ -12,7 +12,7 @@ import re
 import json
 import logging
 from bs4 import BeautifulSoup
-from .base import BaseScraper, fetch_page, extract_price_from_text
+from .base import distinct_offers, BaseScraper, fetch_page, extract_price_from_text
 
 logger = logging.getLogger(__name__)
 
@@ -57,13 +57,7 @@ class WalmartScraper(BaseScraper):
                 logger.info(f"[Walmart] {query} page {page}: found {len(page_products)} products")
 
         # 去重（按产品ID/URL）
-        seen = set()
-        unique = []
-        for p in all_products:
-            key = p.get('product_id', '') or p.get('url', '')
-            if key and key not in seen:
-                seen.add(key)
-                unique.append(p)
+        unique = distinct_offers(all_products)
 
         logger.info(f"[Walmart] Total unique products after dedup: {len(unique)}")
 
@@ -94,13 +88,7 @@ class WalmartScraper(BaseScraper):
             products.extend(self._extract_with_regex(html))
 
         # 去重
-        seen = set()
-        unique = []
-        for p in products:
-            key = p.get('url', '') or p.get('title', '')
-            if key and key not in seen:
-                seen.add(key)
-                unique.append(p)
+        unique = distinct_offers(products)
 
         return unique
 

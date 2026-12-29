@@ -11,7 +11,7 @@ import re
 import json
 import logging
 from bs4 import BeautifulSoup
-from .base import BaseScraper, fetch_page, match_product, extract_price_from_text
+from .base import distinct_offers, BaseScraper, fetch_page, match_product, extract_price_from_text
 
 logger = logging.getLogger(__name__)
 
@@ -51,13 +51,7 @@ class AmazonScraper(BaseScraper):
                 logger.info(f"[Amazon] {query} page {page}: found {len(page_products)} products")
 
         # 去重（按 ASIN/URL）
-        seen = set()
-        unique = []
-        for p in all_products:
-            key = p.get('asin', '') or p.get('url', '')
-            if key and key not in seen:
-                seen.add(key)
-                unique.append(p)
+        unique = distinct_offers(all_products)
 
         logger.info(f"[Amazon] Total unique products after dedup: {len(unique)}")
 
@@ -136,27 +130,29 @@ class AmazonScraper(BaseScraper):
         if not title:
             return None
 
-        # 提取价格
+        # Read only the current offer, not crossed-out list prices,
+        # installment plans or arbitrary dollar amounts in the card.
+        if re.fullmatch(r"[A-Z0-9]{10}", asin):
+            url = f"https://www.amazon.com/dp/{asin}"
+        else:
+            return None
         price = None
-        price_selectors = [
-            'span.a-price span.a-offscreen',
-            'span.a-price-whole',
-            'span#priceblock_ourprice',
-            'span#priceblock_dealprice',
-            'span.a-offscreen',
-        ]
-        for sel in price_selectors:
-            el = item.select_one(sel)
-            if el:
-                text = el.get_text(strip=True)
-                price = extract_price_from_text(text)
-                if price:
+        for offer in item.select("span.a-price:not(.a-text-price)"):
+            element = offer.select_one("span.a-offscreen")
+            if element:
+                candidate = extract_price_from_text(element.get_text(" ", strip=True))
+            else:
+                whole = offer.select_one(".a-price-whole")
+                fraction = offer.select_one(".a-price-fraction")
+                candidate = None
+                if whole and fraction:
+                    amount = whole.get_text(strip=True).rstrip(".") + "." + fraction.get_text(strip=True)
+                    candidate = extract_price_from_text(amount)
+            if candidate is not None:
+                if price is not None and price != candidate:
+                    price = None
                     break
-
-        # 正则回退
-        if price is None:
-            text = item.get_text()
-            price = extract_price_from_text(text)
+                price = candidate
 
         return {
             'title': title,
