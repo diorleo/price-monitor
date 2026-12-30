@@ -183,3 +183,8 @@ Verification challenges and access-denied responses are not bypassed. A zero
 quote result due to network or retailer access restrictions is not evidence
 that the retailer lacks the product. These changes do not require a paid proxy,
 external API, database, or new Render service.
+
+### P4 运行可靠性
+
+- `GET /api/operational-status` 只读返回当前有效商品×渠道的已验证数、缺失数、最后真实报价时间、最近任务状态；超过 48 小时或没有可验证报价标记 stale，不把失败采集或旧快照当作成功。健康探测和状态查询使用短 SQLite 忙等待。
+- 重启中断的任务会记录失败与结束时间；不改动价格快照或历史数据。

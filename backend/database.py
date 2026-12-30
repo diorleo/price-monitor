@@ -8,11 +8,11 @@ from datetime import datetime
 DB_PATH = os.environ.get('PRICE_MONITOR_DB_PATH') or os.path.join(os.path.dirname(__file__), 'data', 'price_monitor.db')
 
 
-def get_conn(path=None):
-    conn = sqlite3.connect(path or DB_PATH, timeout=30)
+def get_conn(path=None, timeout=30):
+    conn = sqlite3.connect(path or DB_PATH, timeout=timeout)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("PRAGMA foreign_keys=ON")
     except Exception:
