@@ -12,7 +12,7 @@ import re
 import json
 import logging
 from bs4 import BeautifulSoup
-from .base import BaseScraper, fetch_page, match_product, extract_price_from_text
+from .base import BaseScraper, fetch_page, match_product, extract_price_from_text, distinct_offers
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +20,12 @@ logger = logging.getLogger(__name__)
 # still match exactly; a changed handle/title or variant is not accepted.
 # No cross-generation aliases or inferred replacements for unavailable SKUs.
 OFFICIAL_ALIASES = {
+    # P5: model codes independently corroborated by retailer manufacturer
+    # model fields; only the exact US Shopify handle and title are accepted.
+    "RS053": ("MOZA R3 Racing Wheel and Pedals", "r3-racing-bundle-xbox", "MOZA R3 Racing Wheel and Pedals for Xbox & PC"),
+    "RS071": ("MOZA Truck Driving Simulator", "trucking-bundle", "MOZA Trucking Bundle"),
+    "RS032": ("MOZA ES Formula Wheel Mod", "esx-formula-mod", "Formula Wheel Mod for ES, ES Lite & ESX"),
+    "RS073": ("MOZA Long Throttle Plate", "crp2-full-length-plate", "CRP2 Full Length Throttle Replacement Plate"),
     "AS008": ("MOZA MTP Throttle Panel", "mtp-throttle", "MOZA MTP Throttle"),
     "AS014": ("MOZA MTQ Throttle Panel", "mtq-throttle", "MOZA MTQ Throttle Quadrant"),
     "AS009": ("MOZA MTLP Take-off Landing Panel", "mtlp-panel", "MOZA MTLP Panel"),
@@ -58,13 +64,7 @@ class MozaOfficialScraper(BaseScraper):
         # prices. On failure, return Missing instead of parsing ambiguous cards.
 
         # 去重
-        seen = set()
-        unique = []
-        for p in all_products:
-            key = p.get('url', '') or p.get('title', '')
-            if key and key not in seen:
-                seen.add(key)
-                unique.append(p)
+        unique = distinct_offers(all_products)
 
         logger.info(f"[MOZA Official] Total products found: {len(unique)}")
 
