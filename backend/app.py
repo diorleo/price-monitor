@@ -111,7 +111,7 @@ crawl_lock = threading.Lock()
 def healthz():
     """Readiness check: no write or upstream crawl on health probes."""
     try:
-        with closing(get_conn()) as conn:
+        with closing(get_conn(timeout=1)) as conn:
             conn.execute("SELECT 1 FROM products LIMIT 1").fetchone()
         return jsonify(status="ok", service="price-monitor", commit=os.environ.get("RENDER_GIT_COMMIT", "")[:12])
     except sqlite3.Error:
@@ -126,6 +126,41 @@ def index():
 # ═══════════════════════════════════════════════════════════════════════════════
 # API: Dashboard
 # ═══════════════════════════════════════════════════════════════════════════════
+@app.get("/api/operational-status")
+def operational_status():
+    """Only currently active, real quotes count as verified, not failed attempts."""
+    try:
+        with closing(get_conn(timeout=2)) as conn:
+            conn.execute("BEGIN")
+            expected = conn.execute("""SELECT
+                (SELECT COUNT(*) FROM products WHERE status='Active') *
+                (SELECT COUNT(*) FROM channels WHERE status='Active')""").fetchone()[0]
+            row = conn.execute("""SELECT COUNT(*) AS verified, MAX(checked) AS last_verified FROM (
+                SELECT ps.channel_id, ps.product_code, MAX(ps.crawl_time) AS checked
+                FROM price_snapshots ps
+                JOIN products p ON p.code=ps.product_code AND p.status='Active'
+                JOIN channels c ON c.id=ps.channel_id AND c.status='Active'
+                WHERE ps.data_source='real' AND ps.listing_price>0 GROUP BY ps.channel_id, ps.product_code
+            )""").fetchone()
+            last = conn.execute("SELECT status,start_time,end_time FROM task_logs ORDER BY id DESC LIMIT 1").fetchone()
+        verified, stamp = row["verified"], row["last_verified"]
+        age_hours = None
+        try:
+            ts = datetime.strptime(stamp,"%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+            age_hours = round((datetime.now(timezone.utc)-ts).total_seconds()/3600,2)
+        except (TypeError, ValueError):
+            pass
+        stale = age_hours is None or not 0 <= age_hours <= 48
+        state = "stale" if stale else "partial" if verified < expected else "current"
+        return jsonify(service="price-monitor", status=state, expected_listings=expected,
+                       verified_listings=verified, missing_listings=max(0,expected-verified),
+                       last_verified_at=stamp, age_hours=age_hours, stale=stale,
+                       last_task=dict(last) if last else None, commit=os.environ.get("RENDER_GIT_COMMIT","")[:12])
+    except sqlite3.Error:
+        return jsonify(service="price-monitor",status="unavailable"),503
+
+
+
 @app.route('/api/dashboard', methods=['GET'])
 def api_dashboard():
     conn = get_conn()
@@ -719,7 +754,8 @@ try:
     seed_defaults()
     # A previous process may have exited during a crawl.
     with closing(get_conn()) as conn, conn:
-        conn.execute("UPDATE task_logs SET status='failed', details='Interrupted by server restart' WHERE status='running'")
+        conn.execute("UPDATE task_logs SET status='failed', end_time=?, details='Interrupted by server restart' WHERE status='running'",
+                     (datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),))
     _reschedule_cron()
     logger.info("Database and scheduler initialized successfully")
 except Exception as e:

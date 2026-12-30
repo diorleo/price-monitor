@@ -36,6 +36,21 @@ class TestMonitor(unittest.TestCase):
             conn.execute("DELETE FROM task_logs")
 
     @patch("crawl_engine.get_scraper", return_value=FakeScraper())
+    def test_operational_status_does_not_confuse_failed_attempt_with_verified_quote(self, scraper):
+        self.assertTrue(self.client.get("/api/operational-status").json["stale"])
+        run_crawl(_create_task("Test", "verified"))
+        before = self.client.get("/api/operational-status").json
+        self.assertEqual(before["status"],"partial")
+        self.assertEqual(before["verified_listings"],7)
+        self.assertEqual(before["expected_listings"],72*7)
+        scraper.return_value = None
+        run_crawl(_create_task("Test", "no data"))
+        after = self.client.get("/api/operational-status").json
+        self.assertEqual(after["last_task"]["status"],"failed")
+        self.assertEqual(after["last_verified_at"],before["last_verified_at"])
+        self.assertEqual(after["verified_listings"],before["verified_listings"])
+
+    @patch("crawl_engine.get_scraper", return_value=FakeScraper())
     def test_real_crawl_and_total_failure_retains_snapshot(self, scraper):
         result = run_crawl(_create_task("Test", "offline fixture"))
         self.assertTrue(result["success"])
