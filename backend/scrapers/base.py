@@ -294,7 +294,9 @@ def _match_score(product, result):
         return None
     # The official scraper can attach a curated handle+title mapping after
     # checking the unchanged local SKU. Such a record is exclusive to that SKU.
-    verified_code = result.get("verified_catalog_code") if result.get("source_official") else None
+    verified_code = result.get("verified_catalog_code") if (
+        result.get("source_official") or result.get("source_verified_listing")
+    ) else None
     if verified_code:
         return 280 if verified_code == product.get("code") else None
     # Explicit retail SKU is stronger than fuzzy text, but a different SKU

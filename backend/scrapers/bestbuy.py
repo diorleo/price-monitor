@@ -21,6 +21,21 @@ from .structured_offers import extract_structured_offers
 
 logger = logging.getLogger(__name__)
 
+# Reviewed public product-detail URLs (manufacturer model codes RS053,
+# RS071 and RS073). Prices are never stored here; require the live page's
+# exact retailer SKU, listing identifier, title and structured USD offer.
+REVIEWED_LISTINGS = {
+    "RS053": ("MOZA R3 Racing Wheel and Pedals", "6622075", "J3R84PHTFH",
+              "Moza Racing - R3 Direct Drive Sim Racing Bundle with 3.9Nm of force with Pedals, Wheelbase, & Wheel for Windows - PC & Xbox Bundle",
+              "https://www.bestbuy.com/product/moza-racing-r3-direct-drive-sim-racing-bundle-with-3-9nm-of-force-for-xbox-one-xbox-series-xs-and-pc-pedals-wheelbase-wheel-black/J3R84PHTFH"),
+    "RS071": ("MOZA Truck Driving Simulator", "6644622", "J3R84PHWPZ",
+              "Moza Racing - Direct Drive Truck Driving Simulator Bundle with Truck Wheel, Pedals, and Wheelbase for Windows - R5 Truck Bundle 5.5Nm",
+              "https://www.bestbuy.com/product/moza-racing-truck-simulator-bundle/J3R84PHWPZ"),
+    "RS073": ("MOZA Long Throttle Plate", "6680290", "J3R84PHW9W",
+              "Moza Racing - Full Length Sim Racing Throttle Replacement Plate for CRP2 for Windows",
+              "https://www.bestbuy.com/product/moza-racing-full-length-sim-racing-throttle-replacement-plate-for-crp2-for-windows/J3R84PHW9W"),
+}
+
 
 class BestBuyScraper(BaseScraper):
     channel_name = "Best Buy"
@@ -45,7 +60,7 @@ class BestBuyScraper(BaseScraper):
             return results
 
         # ── 多搜索词 + 分页 ──
-        all_products = []
+        all_products = self._fetch_reviewed_listings(active)
         for query, max_pages in self.SEARCH_QUERIES:
             for page in range(1, max_pages + 1):
                 search_url = self.SEARCH_URL.format(query=query)
@@ -78,6 +93,29 @@ class BestBuyScraper(BaseScraper):
 
         fallback_url = self.SEARCH_URL.format(query="MOZA+RACING")
         return self._match_all_products(unique_products, fallback_url)
+
+    def _fetch_reviewed_listings(self, active):
+        """Try known public detail pages first; respect shared host cooldown.
+
+        A changed title/identity is deliberately not promoted to a match.
+        Search results still participate in the normal conflict resolver.
+        """
+        rows = []
+        for product in active:
+            spec = REVIEWED_LISTINGS.get(product["code"])
+            if not spec or product["name"] != spec[0]:
+                continue
+            name, sku, listing_id, title, url = spec
+            html = fetch_page(url, retries=1, delay=self.delay)
+            if not html:
+                continue
+            for offer in self._extract_from_json_ld(html):
+                from urllib.parse import urlsplit
+                if (offer.get("sku") == sku and offer.get("title") == title
+                        and urlsplit(offer["url"]).path.rstrip("/").rsplit("/", 1)[-1] == listing_id):
+                    rows.append({**offer, "verified_catalog_code": product["code"],
+                                 "source_verified_listing": True})
+        return rows
 
     def _parse_search_results(self, html: str) -> list[dict]:
         """解析搜索结果页 HTML，返回产品列表"""
