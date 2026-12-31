@@ -195,3 +195,6 @@ external API, database, or new Render service.
 
 - `GET /api/operational-status` 只读返回当前有效商品×渠道的已验证数、缺失数、最后真实报价时间、最近任务状态；超过 48 小时或没有可验证报价标记 stale，不把失败采集或旧快照当作成功。健康探测和状态查询使用短 SQLite 忙等待。
 - 重启中断的任务会记录失败与结束时间；不改动价格快照或历史数据。
+
+### P7 catalog changes and Micro Center
+The MICROCENTER adapter uses bounded public US search and exact new, in-stock USD product-detail evidence. It does not use cached/search-only quotations as live prices. `/api/operational-status` adds attempted, unavailable and not-yet-checked pairs per active channel, scraper support, and `history_row_gaps` (task's recorded row total minus recovered rows). Historic snapshots freeze their own catalog references: deleting a current product or channel does not invalidate earlier backups. Missing rows are reported, never synthesized.

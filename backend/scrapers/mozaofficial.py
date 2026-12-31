@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 # still match exactly; a changed handle/title or variant is not accepted.
 # No cross-generation aliases or inferred replacements for unavailable SKUs.
 OFFICIAL_ALIASES = {
+    # Exact distinctive new model from the public US product catalog.
+    "RS114": ("MOZA Mustang GTD Sim-Racing Steering Wheel", "ford-gtd-wheel", "MOZA Ford Mustang GTD Wheel"),
     # P5: model codes independently corroborated by retailer manufacturer
     # model fields; only the exact US Shopify handle and title are accepted.
     "RS053": ("MOZA R3 Racing Wheel and Pedals", "r3-racing-bundle-xbox", "MOZA R3 Racing Wheel and Pedals for Xbox & PC"),
