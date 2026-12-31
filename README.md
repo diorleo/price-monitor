@@ -153,13 +153,20 @@ python backend/backup.py backup --source backend/data/price_monitor.db --destina
 
 验证过的 SQLite 备份可以用同一命令复制恢复到一个新的数据库路径。恢复前应停止应用并保留原库，不覆盖现有数据库或 WAL/SHM 日志。通过 `PRICE_MONITOR_DB_PATH` 选择恢复后的路径，再启动应用。
 
-**仅在没有完整 DB 时：从有 manifest 和 SHA-256 的 API 备份压缩包恢复最新快照**：
+**仅在没有完整 DB 时：从有 manifest 和 SHA-256 的 API 备份压缩包恢复已备份的快照**：
 
 ```bash
 python backend/backup.py restore-api --archive /private/price-production-crawl.zip --destination /private/price-restored.db
 ```
 
-恢复校验压缩包的每个文件、报价来源、SKU/渠道关系、任务总数和状态分布，拒绝无效或重复记录。保留真实报价与 Missing 状态，并为此次快照恢复历史记录；此前的历史趋势及未备份的设置无法重建，设置将填入默认值。不要把恢复的历史误称为完整数据库备份。
+恢复校验压缩包的每个文件、报价来源、SKU/渠道关系、任务总数和状态分布，拒绝无效或重复记录。保留真实报价与 Missing 状态。P6 支持合并多个已验证的私有 API 归档（按时间顺序，最新归档放在最后），再恢复历史、最新快照、任务和已备份设置：
+
+```bash
+python backend/backup.py combine-api --archive /private/older.zip --archive /private/latest.zip --destination /private/combined.zip
+python backend/backup.py restore-api --archive /private/combined.zip --destination /private/restored.db
+```
+
+可将先前合并归档作为下一次合并的输入。重复任务必须内容完全一致；不兼容的目录、任务及历史会被拒绝，不会覆盖文件。恢复结果列出 `history_task_ids`、`missing_history_task_ids`、`history_observed` 及设置是否恢复。`/api/operational-status` 同时报告当前历史行数、真实报价数、各任务历史记录及缺失/不匹配的已完成任务，便于区分服务在线和历史完整性。不重建未备份的历史；旧归档没有设置时仍采用默认值。不要把部分归档误称为完整数据库备份。
 
 若平台提供私有挂载的 API 归档（ZIP 或后缀为 `.b64` 的 base64 文本 ZIP，后者兼容 Render plaintext Secret File），可设置 `PRICE_MONITOR_BOOTSTRAP_ARCHIVE` 为该文件路径。在目标 DB 不存在时导入，已存在时不会覆盖；无效归档会阻止启动并由健康检查反映。切勿把实际档案或凭证提交到公开 GitHub。恢复机制不等于免费实例的自动持久化，仍需独立持久存储、定期备份及恢复演练。
 
