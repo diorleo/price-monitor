@@ -142,7 +142,15 @@ def operational_status():
                 JOIN channels c ON c.id=ps.channel_id AND c.status='Active'
                 WHERE ps.data_source='real' AND ps.listing_price>0 GROUP BY ps.channel_id, ps.product_code
             )""").fetchone()
-            last = conn.execute("SELECT status,start_time,end_time FROM task_logs ORDER BY id DESC LIMIT 1").fetchone()
+            last = conn.execute("SELECT id,status,start_time,end_time FROM task_logs ORDER BY id DESC LIMIT 1").fetchone()
+            history = [dict(r) for r in conn.execute("""SELECT task_id, COUNT(*) AS rows,
+                SUM(CASE WHEN data_source='real' AND listing_price>0 THEN 1 ELSE 0 END) AS verified
+                FROM price_history GROUP BY task_id ORDER BY task_id""")]
+            completed = {r["id"]: r["products"] for r in conn.execute(
+                "SELECT id,products FROM task_logs WHERE status IN ('success','partial') AND products>0")}
+        by_task = {r["task_id"]: r["verified"] for r in history if r["task_id"] is not None}
+        missing_history = sorted(set(completed) - set(by_task))
+        mismatched_history = sorted(k for k in completed if k in by_task and by_task[k] != completed[k])
         verified, stamp = row["verified"], row["last_verified"]
         age_hours = None
         try:
@@ -155,7 +163,12 @@ def operational_status():
         return jsonify(service="price-monitor", status=state, expected_listings=expected,
                        verified_listings=verified, missing_listings=max(0,expected-verified),
                        last_verified_at=stamp, age_hours=age_hours, stale=stale,
-                       last_task=dict(last) if last else None, commit=os.environ.get("RENDER_GIT_COMMIT","")[:12])
+                       last_task=dict(last) if last else None,
+                       history_rows=sum(r["rows"] for r in history),
+                       history_verified_rows=sum(r["verified"] for r in history),
+                       history_tasks=history, missing_history_task_ids=missing_history,
+                       mismatched_history_task_ids=mismatched_history,
+                       commit=os.environ.get("RENDER_GIT_COMMIT","")[:12])
     except sqlite3.Error:
         return jsonify(service="price-monitor",status="unavailable"),503
 

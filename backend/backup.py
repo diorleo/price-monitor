@@ -1,7 +1,7 @@
 """Offline recovery and SQLite-native backup; never overwrites an existing DB.
 
-The API archive restores the *latest* price snapshot, its task logs and catalog.
-It cannot reconstruct previous historical snapshots or omitted settings.
+API archives recover only explicitly backed-up snapshots, settings and tasks.
+Multiple verified snapshots can be combined into one private checkpoint.
 """
 import argparse
 import base64
@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -106,9 +107,14 @@ def _read_api_archive(path):
         for filename, digest in hashes.items():
             if hashlib.sha256(z.read(filename)).hexdigest() != digest:
                 raise ValueError(f"Checksum mismatch: {filename}")
-        data = {k: json.loads(z.read(k)) for k in required}
-        if any(not isinstance(v, list) or any(not isinstance(x, dict) for x in v) for v in data.values()):
+        optional = {"history-snapshots.json", "settings.json"}
+        data = {k: json.loads(z.read(k)) for k in required | (optional & set(names))}
+        if any(not isinstance(data[k], list) or any(not isinstance(x, dict) for x in data[k]) for k in required):
             raise ValueError("Archive members must contain arrays of objects")
+        if "history-snapshots.json" in data and not isinstance(data["history-snapshots.json"], list):
+            raise ValueError("Invalid history snapshot list")
+        if "settings.json" in data:
+            _validate_settings(data["settings.json"])
     return manifest, data
 
 
@@ -126,19 +132,22 @@ def _insert(conn, table, fields, rows):
                      [tuple(row[k] for k in fields) for row in rows])
 
 
-def restore_api_archive(archive, destination):
-    """Import a verified API export to a new DB. Source provenance is unchanged."""
-    manifest, data = _read_api_archive(archive)
-    products, channels, tasks, prices = (data[k] for k in
-        ("products.json", "channels.json", "tasks.json", "prices-all.json"))
-    by_product = {p["code"]: p for p in products}
-    by_channel = {c["id"]: c for c in channels}
-    by_task = {t["id"]: t for t in tasks}
-    if (len(by_product) != len(products) or len(by_channel) != len(channels) or len(by_task) != len(tasks)
-        or not products or not channels or not prices):
-        raise ValueError("Duplicate or empty catalog, channels, tasks or prices")
-    if any(not _positive_number(p["msrp"]) for p in products):
-        raise ValueError("Invalid catalog MSRP")
+def _validate_settings(settings):
+    keys = {"crawl_time", "tz", "retry", "delay", "thresh_low", "thresh_high", "thresh_critical", "auto_export"}
+    if not isinstance(settings, dict) or set(settings) != keys or any(not isinstance(v, str) for v in settings.values()):
+        raise ValueError("Invalid or incomplete archived settings")
+    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", settings["crawl_time"]) or settings["tz"] not in {"ET", "CT", "MT", "PT", "UTC"}:
+        raise ValueError("Invalid archived schedule")
+    if not 1 <= int(settings["retry"]) <= 5 or not 0.5 <= float(settings["delay"]) <= 60:
+        raise ValueError("Invalid archived retry or delay")
+    low, high, critical = (float(settings[k]) for k in ("thresh_low", "thresh_high", "thresh_critical"))
+    if not (0 < low < critical <= 100 and 0 < high <= 1000) or settings["auto_export"] not in {"yes", "no"}:
+        raise ValueError("Invalid archived price settings")
+
+
+def _validate_snapshot(manifest, prices, by_product, by_channel, by_task):
+    if not isinstance(prices, list) or not prices or any(not isinstance(r, dict) for r in prices):
+        raise ValueError("Empty or invalid snapshot rows")
     declared_task = manifest["task"]
     latest = by_task.get(declared_task["id"])
     if latest != declared_task or latest["status"] not in {"success", "partial"}:
@@ -151,7 +160,8 @@ def restore_api_archive(archive, destination):
     statuses = Counter()
     for row in prices:
         pair = (row["channel_id"], row["product_code"])
-        if pair in pairs or row["id"] in ids or row["task_id"] != latest["id"]:
+        if (type(row["id"]) is not int or row["id"] <= 0 or pair in pairs
+                or row["id"] in ids or row["task_id"] != latest["id"]):
             raise ValueError("Conflicting or mixed-task snapshot rows")
         pairs.add(pair)
         ids.add(row["id"])
@@ -164,8 +174,11 @@ def restore_api_archive(archive, destination):
         if row["data_source"] == "real":
             if not _positive_number(row["listing_price"]) or row["status"] not in {"Normal", "Low", "High", "Critical", "Unauthorized"}:
                 raise ValueError("Invalid real price observation")
-            if not row["product_url"]:
+            if not isinstance(row["product_url"], str) or not row["product_url"].startswith(("https://", "http://")):
                 raise ValueError("Real price must retain its source URL")
+            if any(not isinstance(row[f], (int, float)) or isinstance(row[f], bool) or not math.isfinite(row[f])
+                   for f in ("price_diff", "diff_pct")):
+                raise ValueError("Invalid real price calculation")
             observed += 1
             observed_channels[row["channel"]] += 1
         elif (row["data_source"] != "unavailable" or row["listing_price"] is not None or
@@ -178,6 +191,82 @@ def restore_api_archive(archive, destination):
             or anomalies != latest["anomalies"] or dict(statuses) != manifest["status_counts"]
             or dict(observed_channels) != manifest["observed_by_channel"]):
         raise ValueError("Snapshot totals do not agree with manifest and task")
+    if observed == 0:
+        raise ValueError("Snapshot has no verified observations")
+    return latest, date, observed
+
+
+SUMMARY_FIELDS = ("task", "total_rows", "unique_product_channel_pairs",
+                  "non_null_prices", "status_counts", "observed_by_channel")
+
+
+def _validated_archive(archive):
+    manifest, data = _read_api_archive(archive)
+    products, channels, tasks, prices = (data[k] for k in
+        ("products.json", "channels.json", "tasks.json", "prices-all.json"))
+    by_product = {p["code"]: p for p in products}
+    by_channel = {c["id"]: c for c in channels}
+    by_task = {t["id"]: t for t in tasks}
+    if (len(by_product) != len(products) or len(by_channel) != len(channels) or len(by_task) != len(tasks)
+        or not products or not channels or not prices):
+        raise ValueError("Duplicate or empty catalog, channels, tasks or prices")
+    if any(not _positive_number(p["msrp"]) for p in products):
+        raise ValueError("Invalid catalog MSRP")
+    latest, date, observed = _validate_snapshot(manifest, prices, by_product, by_channel, by_task)
+    snapshots = {}
+    for entry in data.get("history-snapshots.json", []):
+        task, _, _ = _validate_snapshot(entry["summary"], entry["rows"], by_product, by_channel, by_task)
+        if (task["id"] in snapshots or task["id"] >= latest["id"]
+                or task["end_time"] > latest["end_time"]):
+            raise ValueError("Duplicate or out-of-order historical snapshot")
+        snapshots[task["id"]] = entry
+    snapshots[latest["id"]] = {"summary": {k: manifest[k] for k in SUMMARY_FIELDS}, "rows": prices}
+    for task in tasks:
+        if task["status"] == "running" or not isinstance(task["errors"], list):
+            raise ValueError("Archive contains an unfinished or malformed task")
+    return manifest, data, snapshots, latest, observed
+
+
+def combine_api_archives(archives, destination):
+    """Combine verified snapshots (earliest or previous combined archive first).
+
+    The final archive supplies the catalog, latest task and settings. Refuse
+    conflicting duplicate task snapshots or history absent from its task logs.
+    Never derive old rows from a newer price or overwrite an existing archive.
+    """
+    if not archives:
+        raise ValueError("At least one archive is required")
+    snapshots = {}
+    for archive in archives:
+        manifest, data, incoming, latest, _ = _validated_archive(archive)
+        for task_id, entry in incoming.items():
+            if task_id in snapshots and snapshots[task_id] != entry:
+                raise ValueError("Conflicting snapshots for the same task")
+            snapshots[task_id] = entry
+    if max(snapshots) != latest["id"]:
+        raise ValueError("Final archive is not the latest snapshot")
+    data["history-snapshots.json"] = [snapshots[k] for k in sorted(snapshots) if k != latest["id"]]
+    files = {name: json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+             for name, value in data.items()}
+    manifest = {**manifest, "sha256": {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}}
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        for name, raw in files.items():
+            z.writestr(name, raw)
+        z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+    buffer.seek(0)
+    # Validate the final representation against the final catalog/task ledger.
+    _validated_archive(buffer)
+    with new_database(destination) as stage:
+        Path(stage).write_bytes(buffer.getvalue())
+    return Path(destination)
+
+
+def restore_api_archive(archive, destination):
+    """Import all backed-up snapshots into a new DB; keep provenance unchanged."""
+    manifest, data, snapshots, latest, observed = _validated_archive(archive)
+    products, channels, tasks, prices = (data[k] for k in
+        ("products.json", "channels.json", "tasks.json", "prices-all.json"))
     task_rows = []
     for task in tasks:
         if task["status"] == "running" or not isinstance(task["errors"], list):
@@ -190,13 +279,21 @@ def restore_api_archive(archive, destination):
             _insert(conn, "channels", CHANNEL_FIELDS, channels)
             _insert(conn, "task_logs", TASK_FIELDS, task_rows)
             _insert(conn, "price_snapshots", PRICE_FIELDS, prices)
-            # Only this snapshot can be recovered as history; do not invent earlier runs.
-            _insert(conn, "price_history", tuple(f for f in PRICE_FIELDS if f != "id") + ("date",),
-                    [{**r, "date": date} for r in prices])
+            for task_id, entry in sorted(snapshots.items()):
+                date = _utc_date(entry["summary"]["task"]["end_time"])
+                _insert(conn, "price_history", tuple(f for f in PRICE_FIELDS if f != "id") + ("date",),
+                        [{**r, "date": date} for r in entry["rows"]])
+            if "settings.json" in data:
+                conn.executemany("INSERT INTO settings(key,value) VALUES(?,?)", data["settings.json"].items())
         seed_defaults(stage)
         verify_database(stage)
     return {"rows": len(prices), "observed": observed, "missing": len(prices) - observed,
-            "task_id": latest["id"], "history": "latest snapshot only"}
+            "task_id": latest["id"], "history": "all supplied snapshots" if len(snapshots) > 1 else "latest snapshot only",
+            "history_rows": sum(len(e["rows"]) for e in snapshots.values()),
+            "history_observed": sum(e["summary"]["non_null_prices"] for e in snapshots.values()),
+            "history_task_ids": sorted(snapshots),
+            "missing_history_task_ids": sorted(t["id"] for t in tasks if t["status"] in {"success", "partial"} and t["id"] not in snapshots),
+            "settings_restored": "settings.json" in data}
 
 
 def bootstrap_from_archive(destination, archive):
@@ -226,12 +323,17 @@ def main():
     native = sub.add_parser("backup", help="Consistent SQLite backup or restore to a new path")
     native.add_argument("--source", default=DB_PATH)
     native.add_argument("--destination", required=True)
-    restore = sub.add_parser("restore-api", help="Restore latest snapshot from verified API archive")
+    restore = sub.add_parser("restore-api", help="Restore all supplied verified API snapshots")
     restore.add_argument("--archive", required=True)
     restore.add_argument("--destination", required=True)
+    combine = sub.add_parser("combine-api", help="Combine private API archives, latest last")
+    combine.add_argument("--archive", action="append", required=True)
+    combine.add_argument("--destination", required=True)
     args = parser.parse_args()
     if args.action == "backup":
         print(f"Verified SQLite copy: {backup_database(args.source, args.destination)}")
+    elif args.action == "combine-api":
+        print(f"Verified combined archive: {combine_api_archives(args.archive, args.destination)}")
     else:
         print(json.dumps(restore_api_archive(args.archive, args.destination), ensure_ascii=False))
 
