@@ -200,6 +200,35 @@ SUMMARY_FIELDS = ("task", "total_rows", "unique_product_channel_pairs",
                   "non_null_prices", "status_counts", "observed_by_channel")
 
 
+def _catalog_refs(products, channels):
+    """Snapshot identity references are frozen at archive time, not at restore."""
+    return {"product_codes": sorted(p["code"] for p in products),
+            "channels": [{"id": c["id"], "name": c["name"]}
+                         for c in sorted(channels, key=lambda c: c["id"])]}
+
+
+def _historical_refs(refs):
+    if not isinstance(refs, dict) or set(refs) != {"product_codes", "channels"}:
+        raise ValueError("Invalid archived catalog references")
+    codes, channels = refs["product_codes"], refs["channels"]
+    if (not isinstance(codes, list) or not codes or
+            any(not isinstance(code, str) or not code for code in codes) or len(set(codes)) != len(codes)
+            or not isinstance(channels, list) or not channels
+            or any(not isinstance(c, dict) or type(c.get("id")) is not int or c["id"] <= 0
+                   or not isinstance(c.get("name"), str) or not c["name"] for c in channels)):
+        raise ValueError("Invalid archived catalog references")
+    by_channel = {c["id"]: c for c in channels}
+    if len(by_channel) != len(channels):
+        raise ValueError("Duplicate archived channel references")
+    return {code: True for code in codes}, by_channel
+
+
+def _reported_rows(task):
+    """The recorded task total discloses rows omitted by a later catalog deletion."""
+    m = re.match(r"\[REAL\] \d+/(\d+) observed,", task.get("details", "") or "")
+    return int(m[1]) if m else None
+
+
 def _validated_archive(archive):
     manifest, data = _read_api_archive(archive)
     products, channels, tasks, prices = (data[k] for k in
@@ -214,13 +243,19 @@ def _validated_archive(archive):
         raise ValueError("Invalid catalog MSRP")
     latest, date, observed = _validate_snapshot(manifest, prices, by_product, by_channel, by_task)
     snapshots = {}
+    current_refs = _catalog_refs(products, channels)
     for entry in data.get("history-snapshots.json", []):
-        task, _, _ = _validate_snapshot(entry["summary"], entry["rows"], by_product, by_channel, by_task)
+        # Legacy P6 archives use their original top-level catalog. New archives
+        # carry immutable references per snapshot, even after catalog changes.
+        refs = entry.get("catalog_refs", current_refs)
+        archived_products, archived_channels = _historical_refs(refs)
+        task, _, _ = _validate_snapshot(entry["summary"], entry["rows"], archived_products, archived_channels, by_task)
         if (task["id"] in snapshots or task["id"] >= latest["id"]
                 or task["end_time"] > latest["end_time"]):
             raise ValueError("Duplicate or out-of-order historical snapshot")
-        snapshots[task["id"]] = entry
-    snapshots[latest["id"]] = {"summary": {k: manifest[k] for k in SUMMARY_FIELDS}, "rows": prices}
+        snapshots[task["id"]] = {**entry, "catalog_refs": refs}
+    snapshots[latest["id"]] = {"summary": {k: manifest[k] for k in SUMMARY_FIELDS}, "rows": prices,
+                              "catalog_refs": current_refs}
     for task in tasks:
         if task["status"] == "running" or not isinstance(task["errors"], list):
             raise ValueError("Archive contains an unfinished or malformed task")
@@ -240,8 +275,11 @@ def combine_api_archives(archives, destination):
     for archive in archives:
         manifest, data, incoming, latest, _ = _validated_archive(archive)
         for task_id, entry in incoming.items():
-            if task_id in snapshots and snapshots[task_id] != entry:
-                raise ValueError("Conflicting snapshots for the same task")
+            if task_id in snapshots:
+                previous = snapshots[task_id]
+                if (previous["summary"], previous["rows"]) != (entry["summary"], entry["rows"]):
+                    raise ValueError("Conflicting snapshots for the same task")
+                continue  # consistent duplicate, retain original catalog references
             snapshots[task_id] = entry
     if max(snapshots) != latest["id"]:
         raise ValueError("Final archive is not the latest snapshot")
@@ -293,6 +331,9 @@ def restore_api_archive(archive, destination):
             "history_observed": sum(e["summary"]["non_null_prices"] for e in snapshots.values()),
             "history_task_ids": sorted(snapshots),
             "missing_history_task_ids": sorted(t["id"] for t in tasks if t["status"] in {"success", "partial"} and t["id"] not in snapshots),
+            "history_row_gaps": {str(task_id): _reported_rows(entry["summary"]["task"]) - len(entry["rows"])
+                                 for task_id, entry in snapshots.items()
+                                 if (_reported_rows(entry["summary"]["task"]) or 0) > len(entry["rows"])},
             "settings_restored": "settings.json" in data}
 
 

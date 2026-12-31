@@ -22,7 +22,8 @@ from apscheduler.triggers.cron import CronTrigger
 import atexit
 
 from database import DB_PATH, init_db, seed_defaults, get_conn
-from backup import bootstrap_from_configuration
+from backup import bootstrap_from_configuration, _reported_rows
+from scrapers import scraper_class
 from crawl_engine import run_crawl
 
 # ── 日志 ────────────────────────────────────────────────────────────────────
@@ -132,26 +133,43 @@ def operational_status():
     try:
         with closing(get_conn(timeout=2)) as conn:
             conn.execute("BEGIN")
-            expected = conn.execute("""SELECT
-                (SELECT COUNT(*) FROM products WHERE status='Active') *
-                (SELECT COUNT(*) FROM channels WHERE status='Active')""").fetchone()[0]
-            row = conn.execute("""SELECT COUNT(*) AS verified, MAX(checked) AS last_verified FROM (
-                SELECT ps.channel_id, ps.product_code, MAX(ps.crawl_time) AS checked
-                FROM price_snapshots ps
-                JOIN products p ON p.code=ps.product_code AND p.status='Active'
-                JOIN channels c ON c.id=ps.channel_id AND c.status='Active'
-                WHERE ps.data_source='real' AND ps.listing_price>0 GROUP BY ps.channel_id, ps.product_code
-            )""").fetchone()
+            product_count = conn.execute("SELECT COUNT(*) FROM products WHERE status='Active'").fetchone()[0]
+            channel_rows = conn.execute("""SELECT c.id, c.name, COUNT(pairs.product_code) AS attempted,
+                    COALESCE(SUM(pairs.verified),0) AS verified, MAX(pairs.checked) AS last_verified
+                FROM channels c LEFT JOIN (
+                    SELECT ps.channel_id, ps.product_code,
+                        MAX(CASE WHEN ps.data_source='real' AND ps.listing_price>0 THEN 1 ELSE 0 END) AS verified,
+                        MAX(CASE WHEN ps.data_source='real' AND ps.listing_price>0 THEN ps.crawl_time END) AS checked
+                    FROM price_snapshots ps JOIN products p ON p.code=ps.product_code AND p.status='Active'
+                    WHERE ps.data_source IN ('real','unavailable')
+                    GROUP BY ps.channel_id, ps.product_code
+                ) pairs ON pairs.channel_id=c.id
+                WHERE c.status='Active' GROUP BY c.id,c.name ORDER BY c.name""").fetchall()
+            channel_coverage = [
+                dict(channel_id=r["id"], name=r["name"], scraper_supported=scraper_class(r["name"]) is not None,
+                     expected=product_count, attempted=r["attempted"], verified=r["verified"],
+                     unavailable=r["attempted"]-r["verified"], not_yet_checked=product_count-r["attempted"],
+                     last_verified_at=r["last_verified"]) for r in channel_rows]
+            expected = product_count * len(channel_rows)
+            attempted = sum(r["attempted"] for r in channel_rows)
+            verified = sum(r["verified"] for r in channel_rows)
+            stamp = max((r["last_verified"] for r in channel_rows if r["last_verified"]), default=None)
             last = conn.execute("SELECT id,status,start_time,end_time FROM task_logs ORDER BY id DESC LIMIT 1").fetchone()
             history = [dict(r) for r in conn.execute("""SELECT task_id, COUNT(*) AS rows,
                 SUM(CASE WHEN data_source='real' AND listing_price>0 THEN 1 ELSE 0 END) AS verified
                 FROM price_history GROUP BY task_id ORDER BY task_id""")]
-            completed = {r["id"]: r["products"] for r in conn.execute(
-                "SELECT id,products FROM task_logs WHERE status IN ('success','partial') AND products>0")}
+            completed_tasks = [dict(r) for r in conn.execute(
+                "SELECT id,products,details FROM task_logs WHERE status IN ('success','partial') AND products>0")]
+            completed = {r["id"]: r["products"] for r in completed_tasks}
         by_task = {r["task_id"]: r["verified"] for r in history if r["task_id"] is not None}
         missing_history = sorted(set(completed) - set(by_task))
         mismatched_history = sorted(k for k in completed if k in by_task and by_task[k] != completed[k])
-        verified, stamp = row["verified"], row["last_verified"]
+        by_task_rows = {r["task_id"]: r["rows"] for r in history}
+        gaps = {}
+        for task in completed_tasks:
+            total = _reported_rows(task)
+            if total is not None and total != by_task_rows.get(task["id"], 0):
+                gaps[str(task["id"])] = total - by_task_rows.get(task["id"], 0)
         age_hours = None
         try:
             ts = datetime.strptime(stamp,"%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
@@ -162,6 +180,9 @@ def operational_status():
         state = "stale" if stale else "partial" if verified < expected else "current"
         return jsonify(service="price-monitor", status=state, expected_listings=expected,
                        verified_listings=verified, missing_listings=max(0,expected-verified),
+                       attempted_listings=attempted, unavailable_listings=attempted-verified,
+                       not_yet_checked_listings=expected-attempted, channel_coverage=channel_coverage,
+                       history_row_gaps=gaps,
                        last_verified_at=stamp, age_hours=age_hours, stale=stale,
                        last_task=dict(last) if last else None,
                        history_rows=sum(r["rows"] for r in history),
